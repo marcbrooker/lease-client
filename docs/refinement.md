@@ -1,7 +1,8 @@
 # Refinement: the Rust core implements the Veil client
 
-Status: 2026-11-24. Covers the whole core: acquisition, heartbeat and
-release.
+Status: 2026-11-27. Covers the whole core: acquisition, heartbeat and
+release. Builds against the current model, including late fenced writes
+(`docs/veil-model.md`).
 
 ## What is proved
 
@@ -191,6 +192,12 @@ outside the core.
 - **`Good`.** Every design flag on, `waitMin = lease`, `holdMax = hold` (for
   `is_valid_sim`), and the model's version bound above any `u64`.
 
+The simulation's model monitor (`docs/simulation.md`, "The model monitor")
+tests the first three on real driver code: it replays simulated runs
+through the model's executable transitions and checks `E` before, and `R`
+and `CmdR` after, every core step, with nonces renamed onto the model's
+counter. That is a test of the hypotheses, not a proof of them.
+
 ## What is not covered yet
 
 - **One core at a time.** A run puts one Rust core in the model, and the
@@ -204,10 +211,11 @@ outside the core.
   size (`docs/veil-model.md`), but on a separate module and trusting cvc5,
   so it does not carry over as a Lean theorem yet. P5 was model-checked on
   a smaller instance (two clients, small bounds) only.
-- **Nonces.** The driver must pass the model's next nonce, and it must be
-  non-zero (`run_core`'s hypotheses). The core does use `crash` for one of
-  its own steps: abandoning a session whose heartbeat never resolved
-  (`Expired` or `NotReleased`). That step is proved.
+- **Environments the model cannot produce.** A run's environment is the
+  model's, which keeps one timed-out write per client. A real network can
+  deliver an older timed-out write after a newer one also timed out; the
+  model monitor sees this in 22 of 600 simulated runs. The run theorems say
+  nothing about such runs (`docs/veil-model.md`, "Limits").
 - **The protocol properties.** P2 and P3 are proved for all sizes and along
   every run of the core. P1 is proved for all sizes, trusting cvc5, on a
   separate module. P5 comes from model checking two clients with bounded

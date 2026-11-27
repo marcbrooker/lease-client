@@ -337,6 +337,13 @@ copy. Review the diff, accept it with `./scripts/extract-lean.sh --write`,
 and fix the proofs that break. A change to the core's behaviour usually needs
 a matching change to the Veil model, or the refinement proof fails.
 
+Keep `lock-core` in the style Charon and Aeneas extract cleanly: `Copy`
+data, enums with data, no traits, `u64` time arithmetic in subtraction
+form (`now - t >= d` after checking `now >= t`), and no `==` on `Option`
+(Aeneas has no model of its `PartialEq`; `same_version` spells it out).
+Derived `Debug` and `PartialEq` sit behind `cfg(not(charon))`, so the
+extracted Lean needs no `core::fmt` axioms.
+
 The conformance tests are opt-in. They write items, create tables, and
 delete nothing:
 
@@ -843,8 +850,6 @@ An acquiring client then waits one lease and retakes the lock from itself
 - [`docs/spec.md`](docs/spec.md): properties, assumptions, protocol, backends.
 - [`docs/veil-model.md`](docs/veil-model.md): the model, its mutation runs, and
   what the refinement changed in it.
-- [`docs/aeneas-spike.md`](docs/aeneas-spike.md): how the core gets into Lean,
-  and the friction found.
 - [`docs/refinement.md`](docs/refinement.md): the refinement theorem, its
   hypotheses, and the step correspondence.
 - [`docs/simulation.md`](docs/simulation.md): the turmoil simulation, its

@@ -41,7 +41,8 @@ not mechanised.
 
 P4 holds by construction: the hb and rel writes are conditional on the version
 the holder last wrote. P6 and P7 appear as design flags (below). P8 belongs to
-the Rust core (see `docs/aeneas-spike.md`). P9 and P10 are not modelled.
+the Rust core: the Aeneas proofs show it per step (README, "What is
+proved"). P9 and P10 are not modelled; the simulation tests P9.
 
 ## Results
 
@@ -168,6 +169,14 @@ when a resolving read showed one (`recvHeartbeatResolve`).
   restart as `crash`.
 - The nonce bound means at most three writes per run, and only one earlier
   Unknown write is tracked, as in the core.
+- Each client has one zombie slot: a write that times out replaces any
+  older timed-out write, which then can never land. A real network can
+  still deliver the older one. The simulation's model monitor sees this in
+  22 of 600 monitored runs (`docs/simulation.md`). The core handles it
+  safely (an acquiring client does not recognise the write and waits a
+  lease; a holder keeps the lock), but no result here, model-checked or
+  proved, covers those runs. Covering them needs a set of in-flight writes
+  per client, which reopens about 29 of the invariant clauses.
 
 ## Toolchain
 

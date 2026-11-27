@@ -13,14 +13,29 @@ safety properties for that seed and prints the counters, but does not
 require the coverage events (an acquisition resolved by writer nonce, a P1
 violation in a broken scenario) that only a campaign of seeds must show.
 
+These commands run the property oracles only. The model monitor, which
+replays runs through the Veil model, is a separate, opt-in test suite with
+its own setup ("The model monitor", below):
+
+```sh
+scripts/build-veil-oracle.sh                                     # after any change to Protocol.lean
+cargo test -p lock-sim --release --test monitor -- --ignored     # 16 seeds per scenario, ~90 s
+```
+
 ## Why
 
 The proofs stop at the sans-IO core. Everything around it is unverified: the
 async driver, timeouts, the mapping of network failures to `Unknown`, the
 heartbeat task, and the computation of the hold window. The simulation runs
-that real code, unchanged, against a simulated network. It covers the
-interface the refinement theorem assumes, and checks the protocol properties
-on runs much longer and wider than the model checker can explore.
+that real code, unchanged, against a simulated network, and checks it two
+ways:
+
+- **Property oracles** check P1, P2, P3 and P9 on each run, on runs much
+  longer and wider than the model checker can explore.
+- **The model monitor** checks that each run is one the Veil model allows,
+  step by step, with the refinement relation checked around every core
+  step. That tests the hypotheses the refinement theorem makes about the
+  driver and the store, on real driver code.
 
 ## Setup
 
@@ -151,7 +166,10 @@ applies the mutants in a git worktree under `target/mutants` (HEAD plus
 local changes, or HEAD alone with `--committed`), with its own build
 directory, so it never edits the checkout, a killed run leaves nothing
 behind, and it does not contend with other builds. One run at a time may
-use it. The tables below come from one-off runs of more mutants.
+use it. The two tables below come from one-off runs of more mutants on
+2026-11-24 and 25, before the driver began pacing its read retries. That
+change shifted every run's timing, so the seed numbers in them would differ
+now; the standing mutants above are rerun against the current code.
 
 The non-vacuity check is itself tested. With own-write recognition disabled
 in the core (`own_write` always returning `None`), the nominal scenario
@@ -180,11 +198,13 @@ of the next request, a window of tens of milliseconds. The lease then
 starts at the newer request's send time, which is at most one network
 latency after the earlier write actually landed, and waiters time their
 wait from when they read that write. So it is not unsafe in the simulation,
-though it breaks P7 as specified; the Aeneas proof of P7 rules it out.
+though it breaks P7 as specified; the Aeneas proof of P7 rules it out, and
+the model monitor catches it (`pending-from-latest`, below).
 
 The P9 oracle catches the bug fixed for unveil acquire-unknown-resolution-bug5:
 with waiters polling only once per lease, a takeover after a holder crash
-takes 1.65 s at seed 152, over that seed's bound.
+takes 1.92 s at seed 153, over that seed's bound (`no-poll` in
+`sim_mutants.py`).
 
 A driver bug the proofs cannot see is caught. With the hold window set too
 large, the nominal scenario (200 seeds) reports P1 violations. Each oracle
@@ -214,7 +234,7 @@ Source: [`crates/lock-sim/src/monitor.rs`](../crates/lock-sim/src/monitor.rs),
 Run:
 
 ```sh
-scripts/build-veil-oracle.sh                                     # once; ~4 min, 2.5 GB
+scripts/build-veil-oracle.sh                                     # ~4 min and 2.5 GB the first time
 cargo test -p lock-sim --release --test monitor -- --ignored     # 16 seeds per scenario, ~90 s
 LOCK_SIM_SEEDS=200 cargo test -p lock-sim --release --test monitor -- --ignored   # ~2.5 min on 3 threads
 LOCK_SIM_SEED=12 LOCK_SIM_MONITOR_VERBOSE=1 cargo test -p lock-sim --release --test monitor -- --ignored --nocapture nominal
@@ -224,6 +244,17 @@ scripts/check-monitor-relation.sh                                # R, E, CmdR ag
 The oracles above check properties. The monitor checks that a run is one
 the Veil model allows, step by step: the core, the driver and the simulated
 store together do only what the model's client and environment can do.
+
+**Running it.** The tests in `tests/monitor.rs` are `#[ignore]`d, so a plain
+`cargo test` (or `cargo test --workspace`) never runs them; pass
+`--ignored`. They need the oracle binary, `target/veil-oracle/ModelCheckerMain`
+(or the path in `LOCK_SIM_VEIL_ORACLE`), and fail with a message naming
+`scripts/build-veil-oracle.sh` when it is missing, rather than skipping.
+Rebuild the oracle after any change to `verification/veil/LockClient/Protocol.lean`
+or `verification/monitor/Oracle.lean`. Nothing checks that the binary is
+current: a stale one replays runs against the old model. The script
+rebuilds the model module only when `Protocol.lean` changed, so a rerun
+with nothing changed takes well under a minute.
 
 **Where the model's transitions come from.** `scripts/build-veil-oracle.sh`
 takes `Protocol.lean` up to `#gen_spec`, unchanged, and adds
