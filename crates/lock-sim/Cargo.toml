@@ -1,0 +1,15 @@
+[package]
+name = "lock-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Deterministic network simulation tests for lock-client, using turmoil"
+
+[dependencies]
+lock-client = { path = "../lock-client", features = ["sim-hooks"] }
+lock-core = { path = "../lock-core" }
+turmoil = "0.7.2"
+tokio = { version = "1.54", features = ["full"] }
+rand = { version = "0.9", features = ["small_rng"] }

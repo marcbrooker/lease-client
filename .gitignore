@@ -1,0 +1,9 @@
+target/
+*.llbc
+.lake/
+verification/aeneas/.lake/
+.DS_Store
+
+# Unveil review reports: local only, never committed.
+unveil/
+*.zip

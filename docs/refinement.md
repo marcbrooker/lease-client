@@ -1,0 +1,252 @@
+# Refinement: the Rust core implements the Veil client
+
+Status: 2026-11-24. Covers the whole core: acquisition, heartbeat and
+release.
+
+## What is proved
+
+`LockRefinement.step_sim`
+([`verification/refinement/LockRefinement/Simulation.lean`](../verification/refinement/LockRefinement/Simulation.lean))
+is stated for every state, event, time and nonce of the Rust core:
+
+```lean
+theorem step_sim (hg : Good th cfg) (hR : R rs (view s c)) (hE : E c ev (view s c))
+    (hnow : s.now = now.val) (hn : s.nonceCtr = nonce.val) (hn1 : 1 ≤ nonce.val) :
+    LockCore.step cfg c rs ev now nonce ⦃ res => Sim th c s res ⦄
+```
+
+Both sides are generated, not transcribed:
+
+- `LockCore.step` is the Aeneas translation of `crates/lock-core/src/lib.rs`.
+- The Veil side is the transition relation Veil generates for each action
+  (`A.ext.tr`) of `verification/veil/LockClient/Protocol.lean`, the same
+  model the model checker runs.
+
+`step_sim` says that the core step returns without panicking, and that its
+result is matched by zero, one or two actions of client `c` in the model. The
+model state afterwards is related to the new core state by `R`, and the
+model client has sent what the core's command asks for (`CmdR`).
+
+`is_valid_sim` links the core's lease check to the model's `valid` predicate,
+which the `mutual_exclusion` property (P1) is stated over.
+
+The axiom audit reports `propext`, `Classical.choice` and `Quot.sound`, and
+no `sorry`.
+
+### How the steps correspond
+
+| Core state | Event | Model actions |
+|---|---|---|
+| Idle | Acquire | startAcquire (or nothing, past the deadline) |
+| Reading | ReadDone, the attempt's pending write | recvAcquireRead (becomes holder) |
+| Reading | ReadDone, other | recvAcquireRead, then sendAcquire, giveUp or nothing |
+| Reading / Resolving | ReadFailed | retryRead, or giveUp |
+| Waiting | Wake | sendAcquire, giveUp or poll |
+| Writing | CasOk | recvAcquire |
+| Writing | CasConflict, own write | recvAcquire |
+| Writing | CasConflict, other | recvAcquire, then sendAcquire, giveUp or nothing |
+| Writing | CasUnknown | acquireTimeout, or giveUp |
+| Resolving | ReadDone, own write | recvAcquireResolve |
+| Resolving | ReadDone, other | recvAcquireResolve, then sendAcquire, giveUp or nothing |
+| Holding | Renew | sendHeartbeat |
+| Holding | Release | sendRelease |
+| Renewing | CasOk, or CasConflict with own write | recvHeartbeat, then sendRelease if a release is pending |
+| Renewing | CasConflict, a record of this session that no tracked write produced | recvHeartbeat (untracked: keep the lease start), then sendRelease if a release is pending |
+| Renewing | CasConflict, other (Lost) | recvHeartbeat |
+| Renewing | CasUnknown | heartbeatTimeout, or crash (lease run out: `Expired`, or `NotReleased` with a release pending) |
+| Renewing / RenewResolving | Release | nothing (the request is remembered) |
+| RenewResolving | ReadDone | recvHeartbeatResolve (landed, not landed, untracked, or lost), then sendRelease if a release is pending |
+| RenewResolving | ReadFailed | retryRead, or crash (lease run out, as above) |
+| Releasing | any write outcome | finishRelease |
+| any | ignored event | nothing |
+
+"Then sendAcquire, giveUp or nothing" is the waiter's decision, proved once
+as `decide_sim`.
+
+### Mutation checks
+
+Two one-line Rust mutations each make a proof fail:
+
+- **Forgetting a timed-out write.** In `Resolving`, the mutant forgets the
+  timed-out request instead of tracking it as `pending`. The core-only
+  Aeneas proofs still pass, because they constrain each step's shape but not
+  what the core remembers. `step_sim` fails at the `Resolving` case.
+- **Dating a renewed lease from the response.** After a successful heartbeat
+  the mutant starts the lease at `now`. The core-only proof (P7) fails, and
+  so does the refinement build that depends on it.
+
+### Whole runs
+
+`LockRefinement/Runs.lean` lifts `step_sim` to runs. `Run th cfg c` is a
+joint system whose states pair a core state with a Veil state. Client `c`
+is the Rust core, and the Veil model plays everything else. It has four
+moves:
+
+- `init`: a fresh `Idle` core with an initial model state.
+- `env`: any model action that is not one of client `c`'s own. That covers
+  the store answering or applying a late write, the SDK's retry, `tick`,
+  fenced writes (the application issues those, not the core), and every
+  action of every other client.
+- `core`: `step` on an event the model's response slots agree with (`E`),
+  at the model's time and with its next nonce. The model follows with
+  client `c`'s actions.
+- `restart`: the process dies and starts again with a fresh core, and the
+  model takes `crash`, which parks any in-flight write as one that can
+  still land.
+
+The theorems:
+
+- `env_same` is the frame lemma: no environment action changes any field
+  of `c` that `R` reads. Store responses change only response contents,
+  and move a slot from in flight to answered.
+- `next_split`: every action of the model Veil assembles
+  (`relationalTransitionSystem`, all 23 labels) is one of `c`'s or an
+  environment action, so `env` leaves nothing out.
+- `run_core`: from any point of a run, a core step on such an event
+  succeeds, and the model can follow it, so the run continues.
+  `run_restart`: a restart is always possible.
+- `run_R` and `run_reachable`: every state of every run is related by `R`,
+  and its model state is reachable in Veil's assembled transition system.
+- `run_is_valid`: on a run, the core's `is_valid` implies the model's
+  `valid` in a reachable state, the predicate P1 is stated over.
+
+Together these say that every run of the core, in any environment the
+model allows, is matched step by step by a run of the model. A check that
+the frame lemma's proof constrains something: adding the response bit
+`rsOk` to what the environment must preserve makes it fail, at exactly
+`storeApply` and `sdkRetry`.
+
+### Fencing along every run
+
+`LockRefinement/Invariants.lean` adds the fencing properties to those runs.
+`Models.LockClient.Spec`, the module the refinement imports, carries an
+inductive invariant for P2 and P3 (`scripts/veil_spec.py`). Veil proves
+each of its verification conditions with cvc5, reconstructs the proof as a
+Lean term (`veil.smt.trust false`), and adds it as a theorem named after
+the action and clause.
+
+- `reachable_inv`: the invariant holds in every reachable state of Veil's
+  assembled transition system. It is proved by induction on reachability.
+  Each step case is closed by the generated theorems for that action, read
+  as statements about its transition relation (`vc_tr`). The initial case
+  evaluates each clause on the one initial state.
+- `reachable_fencing`: so in every reachable state the store's fence has
+  never gone down (P2) and no fenced write has committed with a smaller
+  fence than an earlier one (P3).
+- `run_fencing`: so every model state along every run of the Rust core
+  satisfies P2 and P3, given `fencedLocksRow` (A6, a fenced write's
+  transaction writes the lock row).
+
+All of this is kernel-checked with Lean's standard axioms only.
+
+## What refinement found in the model
+
+Lining the two up showed three places where the Veil model did something the
+Rust core cannot do, or did not model something it does. The model is now
+changed to match, and all nine model checks were rerun (`docs/veil-model.md`).
+
+1. **The model recognised writes the client could not know about.** The old
+   model counted a conflicting record as the client's own write whenever it
+   named the client with the expected fence. It then dated the lease from that
+   write's send time, read straight from the record. A real client only knows
+   the send times of requests it still tracks (`cur` and one `pending`). A
+   write from an attempt it gave up on, or from before a crash, is not one of
+   them. The model now stores the writer's nonce, as the record does. A client
+   recognises a write only if the nonce is one it tracks, exactly as the
+   core's `own_write` does.
+2. **The model kept the wait timer across a failed write.** The core restarts
+   it from the conflict response. Restarting is conservative, and the model now
+   does the same.
+3. **The model had no read retry.** The core re-sends a failed read. The model
+   now has `retryRead`.
+
+Change 1 has a consequence for the protocol, recorded as a narrower P5 in
+`docs/spec.md`. A write the client no longer tracks can still land and name
+the client. An acquiring client then sees a record it does not recognise,
+waits out one lease, and takes the lock from itself. That is safe but costs
+one lease. The model's `no_spurious_loss` property covers writes an acquiring
+client still tracks. A holder recognises any record that names its session,
+whether a heartbeat's conflict or a resolving read shows it, so its side of
+the property is not narrowed.
+
+## What is assumed, not proved
+
+These are the hypotheses of `step_sim`. Each is an obligation on something
+outside the core.
+
+- **`E`: the event is what the store returned.** For a read or a conflict,
+  the model's response slot holds the record the core receives, with absent
+  records as version 0, released. This is the adapter's obligation (the
+  DynamoDB and DSQL adapters, P10 encoding). Records the protocol writes have
+  version at least 1.
+- **Clock.** The core's `now` equals the model's real time. The hold window
+  is proved to satisfy spec 3.2's inequality, millisecond rounding included
+  (`hold_window_spec`), and to be below the lease (`holdSafe_lt_lease`), the
+  model's `holdMax < waitMin`. That the inequality makes the model's
+  discrete time a sound abstraction of drifting real clocks is argued in
+  spec 3.2, not proved.
+- **Nonces.** The driver passes the model's next nonce, which is fresh and
+  non-zero. In a real deployment, nonces are random and unique (A9), and that
+  maps injectively onto the model's counter.
+- **`Good`.** Every design flag on, `waitMin = lease`, `holdMax = hold` (for
+  `is_valid_sim`), and the model's version bound above any `u64`.
+
+## What is not covered yet
+
+- **One core at a time.** A run puts one Rust core in the model, and the
+  other clients are the model's clients. Each real client is a run of this
+  kind on its own, but there is no single theorem with several cores in one
+  run.
+- **Which instance the properties were checked on.** The runs are runs of
+  the model with clients as `u64` and any theory meeting `Good`. Time is
+  bounded by the theory's `maxTime`, which is arbitrary. P2 and P3 carry
+  over to these runs as a theorem (`run_fencing`). P1 is proved at every
+  size (`docs/veil-model.md`), but on a separate module and trusting cvc5,
+  so it does not carry over as a Lean theorem yet. P5 was model-checked on
+  a smaller instance (two clients, small bounds) only.
+- **Nonces.** The driver must pass the model's next nonce, and it must be
+  non-zero (`run_core`'s hypotheses). The core does use `crash` for one of
+  its own steps: abandoning a session whose heartbeat never resolved
+  (`Expired` or `NotReleased`). That step is proved.
+- **The protocol properties.** P2 and P3 are proved for all sizes and along
+  every run of the core. P1 is proved for all sizes, trusting cvc5, on a
+  separate module. P5 comes from model checking two clients with bounded
+  time, versions and nonces (`docs/veil-model.md`). The chain to the Rust
+  code is therefore: proved refinement and proved fencing; an SMT-checked
+  invariant for mutual exclusion, not yet joined to the run theorem; and
+  the assumptions above.
+
+## Running it
+
+```sh
+./scripts/setup-joint-workspace.sh   # once; needs verification/aeneas built
+./scripts/check-refinement.sh        # ~7 min cold (Spec elaboration and the invariant's proofs), ~1 min warm
+```
+
+The joint workspace is `target/veil`. It is the copy-on-write Veil workspace
+plus Aeneas 5a392f4 and its dependencies, which pin the same batteries, aesop,
+ProofWidgets and Qq commits as Veil. The Veil model is imported as
+`Models.LockClient.Spec`, which `scripts/veil_spec.py` derives from
+`Protocol.lean`: everything up to `#gen_spec`, without the model checks,
+the state constraints (which prune the model checker's search and are not
+part of the transition system) and the safety properties not yet proved,
+and with the assumption `fencedLocksRow` and the P2/P3 invariant.
+
+## Files
+
+- `LockRefinement/Veil.lean`: one lemma per Veil client action (`*_sim`).
+  Each says the action is enabled and gives the client's fields afterwards,
+  proved against Veil's generated transition at its canonical field
+  representation.
+- `LockRefinement/Relation.lean`: `R`, `E`, `CmdR`, `Good`, `Sim`, and exact
+  versions of the core's `observe` and `own_write`.
+- `LockRefinement/Simulation.lean`: `decide_sim`, the own-write
+  correspondence (`own_case`, `lost_case`), `held_sim` for a heartbeat that
+  resolves with a release pending, one lemma per core state, `step_sim`, and
+  `is_valid_sim`.
+- `LockRefinement/Runs.lean`: the joint system `Run`, the frame lemma
+  `env_same`, `next_split`, and the run theorems (`run_core`, `run_restart`,
+  `run_R`, `run_reachable`, `run_is_valid`).
+- `LockRefinement/Invariants.lean`: `vc_tr`, `reachable_inv`,
+  `reachable_fencing` and `run_fencing`.
+- `LockRefinement/Audit.lean`: axiom audit.

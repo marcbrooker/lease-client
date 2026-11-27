@@ -1,0 +1,267 @@
+//! DynamoDB backend (spec 1.3 and 5).
+//!
+//! The table needs a string partition key (default attribute name `key`).
+//! Use a single-region table: multi-region eventually consistent global
+//! tables break assumption A5, and multi-region strongly consistent tables
+//! reject the transactions fenced writes need.
+//!
+//! - `read` is `GetItem` with `ConsistentRead`.
+//! - `cas` is `PutItem` conditioned on the stored `version` (or on the item
+//!   not existing), with `ReturnValuesOnConditionCheckFailure=ALL_OLD` so a
+//!   conflict carries the current record.
+//! - Every error other than a failed condition is reported as `Unknown`
+//!   unless the request certainly did not reach DynamoDB or certainly cannot
+//!   succeed. The SDK's own retries are left on: a retry that conflicts with
+//!   the client's own earlier write is recognised by its writer nonce (spec
+//!   3.1 step 5, Veil mutation 7).
+
+use std::collections::HashMap;
+
+use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_dynamodb::operation::put_item::PutItemError;
+use aws_sdk_dynamodb::types::{
+    AttributeValue, ConditionCheck, ReturnValuesOnConditionCheckFailure, TransactWriteItem,
+};
+use aws_sdk_dynamodb::Client;
+
+use crate::codec::{self, Raw};
+use crate::store::{CasOutcome, FencedOutcome, Store, StoreError, StoredRecord};
+use crate::FenceGuard;
+
+#[derive(Clone)]
+pub struct DynamoStore {
+    client: Client,
+    table: String,
+    key_attr: String,
+}
+
+const FATAL_CODES: &[&str] = &[
+    "ResourceNotFoundException",
+    "ValidationException",
+    "AccessDeniedException",
+    "UnrecognizedClientException",
+    "MissingAuthenticationTokenException",
+];
+
+fn to_raw(v: &AttributeValue) -> Raw {
+    match v {
+        AttributeValue::N(s) => Raw::Num(s.clone()),
+        AttributeValue::Bool(b) => Raw::Bool(*b),
+        AttributeValue::S(_) => Raw::Other("a string"),
+        AttributeValue::Null(_) => Raw::Other("null"),
+        _ => Raw::Other("another DynamoDB type"),
+    }
+}
+
+fn from_raw(r: Raw) -> AttributeValue {
+    match r {
+        Raw::Num(s) => AttributeValue::N(s),
+        Raw::Int(i) => AttributeValue::N(i.to_string()),
+        Raw::Bool(b) => AttributeValue::Bool(b),
+        Raw::Other(_) => AttributeValue::Null(true),
+    }
+}
+
+impl DynamoStore {
+    pub fn new(client: Client, table: impl Into<String>) -> Self {
+        DynamoStore {
+            client,
+            table: table.into(),
+            key_attr: "key".to_string(),
+        }
+    }
+
+    /// Uses a partition key attribute other than `key`.
+    ///
+    /// # Panics
+    ///
+    /// If `attr` is the name of a lock record field (`owner`, `fence`,
+    /// `version`, `released`, `writer` or `lease_ms`): the key would
+    /// overwrite that field on every write, and the record would no longer
+    /// decode.
+    pub fn with_key_attribute(mut self, attr: impl Into<String>) -> Self {
+        let attr = attr.into();
+        assert!(
+            !codec::FIELDS.contains(&attr.as_str()),
+            "the key attribute {attr:?} is a lock record field"
+        );
+        self.key_attr = attr;
+        self
+    }
+
+    /// Builds a store from the default AWS configuration chain.
+    pub async fn from_env(table: impl Into<String>) -> Self {
+        let cfg = aws_config::load_from_env().await;
+        Self::new(Client::new(&cfg), table)
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+
+    fn key(&self, key: &str) -> (String, AttributeValue) {
+        (self.key_attr.clone(), AttributeValue::S(key.to_string()))
+    }
+
+    fn decode(item: &HashMap<String, AttributeValue>) -> Result<StoredRecord, StoreError> {
+        codec::decode(|f| item.get(f).map(to_raw)).map_err(|e| StoreError::Fatal(e.to_string()))
+    }
+
+    /// Applies `items` in one transaction, together with a check that the
+    /// lock record still names `guard`'s session (spec 3.5, P3).
+    ///
+    /// Returns `Fatal` without sending anything if an item puts, updates or
+    /// deletes in the lock table: only the lock client may write lock
+    /// records, and deleting one breaks assumption A7. (A condition check on
+    /// the lock table is allowed.) Tables are compared by name, or by the
+    /// name in a table ARN.
+    pub async fn fenced(&self, guard: &FenceGuard, items: Vec<TransactWriteItem>) -> FencedOutcome {
+        let name = |t: &str| t.rsplit_once(":table/").map_or(t, |(_, n)| n).to_string();
+        let lock_table = name(&self.table);
+        for item in &items {
+            let tables = [
+                item.put().map(|p| p.table_name()),
+                item.update().map(|u| u.table_name()),
+                item.delete().map(|d| d.table_name()),
+            ];
+            if tables.into_iter().flatten().any(|t| name(t) == lock_table) {
+                return FencedOutcome::Fatal(format!(
+                    "a fenced write must not write to the lock table {}",
+                    self.table
+                ));
+            }
+        }
+        let (k, v) = self.key(&guard.key);
+        let check = ConditionCheck::builder()
+            .table_name(&self.table)
+            .key(k, v)
+            .condition_expression("#o = :o AND #f = :f AND #r = :false")
+            .expression_attribute_names("#o", codec::OWNER)
+            .expression_attribute_names("#f", codec::FENCE)
+            .expression_attribute_names("#r", codec::RELEASED)
+            .expression_attribute_values(":o", AttributeValue::N(guard.owner.to_string()))
+            .expression_attribute_values(":f", AttributeValue::N(guard.fence.to_string()))
+            .expression_attribute_values(":false", AttributeValue::Bool(false))
+            .build();
+        let check = match check {
+            Ok(c) => c,
+            Err(e) => return FencedOutcome::Fatal(e.to_string()),
+        };
+        let mut all = vec![TransactWriteItem::builder().condition_check(check).build()];
+        all.extend(items);
+        match self
+            .client
+            .transact_write_items()
+            .set_transact_items(Some(all))
+            .send()
+            .await
+        {
+            Ok(_) => FencedOutcome::Applied,
+            Err(SdkError::ServiceError(se)) => {
+                let e = se.err();
+                if e.code() == Some("TransactionCanceledException") {
+                    let reasons = match e {
+                        aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(t) => {
+                            t.cancellation_reasons().to_vec()
+                        }
+                        _ => vec![],
+                    };
+                    let first = reasons.first().and_then(|r| r.code());
+                    if first == Some("ConditionalCheckFailed") {
+                        return FencedOutcome::Rejected;
+                    }
+                    // Cancelled for another reason (a conflicting transaction,
+                    // throttling): nothing was applied; the caller may retry.
+                    return FencedOutcome::Retry(format!("transaction cancelled: {reasons:?}"));
+                }
+                match e.code() {
+                    Some(c) if FATAL_CODES.contains(&c) => FencedOutcome::Fatal(format!("{e}")),
+                    _ => FencedOutcome::Unknown(format!("{e}")),
+                }
+            }
+            Err(SdkError::ConstructionFailure(e)) => FencedOutcome::Fatal(format!("{e:?}")),
+            Err(e) => FencedOutcome::Unknown(format!("{e}")),
+        }
+    }
+}
+
+impl Store for DynamoStore {
+    async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
+        let (k, v) = self.key(key);
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table)
+            .key(k, v)
+            .consistent_read(true)
+            .send()
+            .await;
+        match out {
+            Ok(o) => match o.item() {
+                None => Ok(None),
+                Some(item) => Self::decode(item).map(Some),
+            },
+            Err(SdkError::ServiceError(se)) => match se.err().code() {
+                Some(c) if FATAL_CODES.contains(&c) => {
+                    Err(StoreError::Fatal(format!("{}", se.err())))
+                }
+                _ => Err(StoreError::Transient(format!("{}", se.err()))),
+            },
+            Err(SdkError::ConstructionFailure(e)) => Err(StoreError::Fatal(format!("{e:?}"))),
+            Err(e) => Err(StoreError::Transient(format!("{e}"))),
+        }
+    }
+
+    async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
+        if let Err(e) = codec::check(&new) {
+            return CasOutcome::Fatal(e.to_string());
+        }
+        let (k, v) = self.key(key);
+        let mut item: HashMap<String, AttributeValue> = codec::encode(&new)
+            .into_iter()
+            .map(|(f, r)| (f.to_string(), from_raw(r)))
+            .collect();
+        item.insert(k, v);
+        let req = self
+            .client
+            .put_item()
+            .table_name(&self.table)
+            .set_item(Some(item))
+            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld);
+        let req = match expect {
+            None => req
+                .condition_expression("attribute_not_exists(#k)")
+                .expression_attribute_names("#k", &self.key_attr),
+            Some(ver) => req
+                .condition_expression("#v = :v")
+                .expression_attribute_names("#v", codec::VERSION)
+                .expression_attribute_values(":v", AttributeValue::N(ver.to_string())),
+        };
+        match req.send().await {
+            Ok(_) => CasOutcome::Ok,
+            Err(SdkError::ServiceError(se)) => match se.err() {
+                PutItemError::ConditionalCheckFailedException(c) => match c.item() {
+                    None => CasOutcome::Conflict(None),
+                    Some(item) => match Self::decode(item) {
+                        Ok(r) => CasOutcome::Conflict(Some(r)),
+                        Err(StoreError::Fatal(e)) | Err(StoreError::Transient(e)) => {
+                            CasOutcome::Fatal(e)
+                        }
+                    },
+                },
+                e => match e.code() {
+                    Some(c) if FATAL_CODES.contains(&c) => CasOutcome::Fatal(format!("{e}")),
+                    // Throttling and server errors: the SDK may already have
+                    // retried, so the write may have landed.
+                    _ => CasOutcome::Unknown(format!("{e}")),
+                },
+            },
+            Err(SdkError::ConstructionFailure(e)) => CasOutcome::Fatal(format!("{e:?}")),
+            Err(e) => CasOutcome::Unknown(format!("{e}")),
+        }
+    }
+}

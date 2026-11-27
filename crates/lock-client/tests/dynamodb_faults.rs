@@ -1,0 +1,509 @@
+//! DynamoDB error handling, against a local fake DynamoDB endpoint.
+//!
+//! These tests run the real `DynamoStore` and the real AWS SDK (signing,
+//! retries, error parsing) against a small HTTP server on 127.0.0.1 that
+//! speaks DynamoDB's JSON protocol and fails in scripted ways: condition
+//! failures with and without the old item, throttling, server errors, a
+//! connection dropped before the response, fatal error codes, malformed
+//! items, transaction cancellation reasons, and a write applied on the first
+//! attempt whose response is lost, so the SDK's retry conflicts with it. They
+//! need no AWS account and run in the default test suite with `--features
+//! dynamodb`.
+#![cfg(feature = "dynamodb")]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aws_sdk_dynamodb::config::{Credentials, Region};
+use aws_sdk_dynamodb::types::{
+    AttributeValue, ConditionCheck, Delete, Put, TransactWriteItem, Update,
+};
+use lock_client::dynamodb::DynamoStore;
+use lock_client::*;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// What the fake endpoint does with one request.
+enum Reply {
+    /// HTTP 200 with this JSON body.
+    Ok(Value),
+    /// An error: HTTP status, the DynamoDB error type, and extra fields.
+    Err(u16, &'static str, Value),
+    /// Close the connection without answering.
+    Drop,
+}
+
+type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
+
+/// Serves DynamoDB requests on a local port; `handler` gets the operation
+/// (`PutItem`, `GetItem`, `TransactWriteItems`) and the request body.
+async fn fake_dynamodb(handler: Handler) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(serve(sock, handler.clone()));
+        }
+    });
+    port
+}
+
+async fn serve(mut sock: TcpStream, handler: Handler) {
+    let mut buf = Vec::new();
+    loop {
+        // One HTTP/1.1 request: headers, then Content-Length bytes of body.
+        let head_end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let mut chunk = [0u8; 8192];
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let header = |name: &str| {
+            head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| v.trim().to_string())
+            })
+        };
+        let len: usize = header("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        while buf.len() < head_end + len {
+            let mut chunk = [0u8; 8192];
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let body: Value =
+            serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(json!({}));
+        buf.drain(..head_end + len);
+        let target = header("x-amz-target").unwrap_or_default();
+        let op = target.rsplit('.').next().unwrap_or("").to_string();
+        let (status, json) = match handler(&op, &body) {
+            Reply::Ok(v) => (200, v),
+            Reply::Err(status, kind, extra) => {
+                let mut v = json!({
+                    "__type": format!("com.amazonaws.dynamodb.v20120810#{kind}"),
+                    "message": format!("injected {kind}"),
+                });
+                if let (Value::Object(m), Value::Object(e)) = (&mut v, extra) {
+                    m.extend(e);
+                }
+                (status, v)
+            }
+            Reply::Drop => return,
+        };
+        let text = json.to_string();
+        let resp = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/x-amz-json-1.0\r\n\
+             content-length: {}\r\n\r\n{text}",
+            text.len()
+        );
+        if sock.write_all(resp.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// A store whose SDK client talks to the fake endpoint, retrying up to
+/// `attempts` times with a 1 ms backoff.
+fn store(port: u16, attempts: u32) -> DynamoStore {
+    let conf = aws_sdk_dynamodb::Config::builder()
+        .behavior_version_latest()
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new("AKIDTEST", "SECRET", None, None, "test"))
+        .endpoint_url(format!("http://127.0.0.1:{port}"))
+        .retry_config(
+            aws_sdk_dynamodb::config::retry::RetryConfig::standard()
+                .with_max_attempts(attempts)
+                .with_initial_backoff(Duration::from_millis(1)),
+        )
+        .build();
+    DynamoStore::new(aws_sdk_dynamodb::Client::from_conf(conf), "locks")
+}
+
+fn record(owner: u64, fence: u64, version: u64, writer: u64) -> StoredRecord {
+    StoredRecord {
+        record: Record {
+            owner,
+            fence,
+            version,
+            released: false,
+            writer,
+        },
+        lease_ms: 10_000,
+    }
+}
+
+/// The DynamoDB JSON for a stored record.
+fn item(r: &StoredRecord) -> Value {
+    json!({
+        "key": {"S": "k"},
+        "owner": {"N": r.record.owner.to_string()},
+        "fence": {"N": r.record.fence.to_string()},
+        "version": {"N": r.record.version.to_string()},
+        "released": {"BOOL": r.record.released},
+        "writer": {"N": r.record.writer.to_string()},
+        "lease_ms": {"N": r.lease_ms.to_string()},
+    })
+}
+
+fn handler(f: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static) -> Handler {
+    Arc::new(f)
+}
+
+/// Every request gets `reply`; counts the requests.
+async fn always(reply: fn() -> Reply) -> (DynamoStore, Arc<AtomicUsize>) {
+    let n = Arc::new(AtomicUsize::new(0));
+    let seen = n.clone();
+    let port = fake_dynamodb(handler(move |_, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        reply()
+    }))
+    .await;
+    (store(port, 3), n)
+}
+
+#[tokio::test]
+async fn a_failed_condition_carries_the_current_record() {
+    let current = record(2, 4, 9, 77);
+    let body = item(&current);
+    let port = fake_dynamodb(handler(move |_, _| {
+        Reply::Err(
+            400,
+            "ConditionalCheckFailedException",
+            json!({"Item": body.clone()}),
+        )
+    }))
+    .await;
+    let out = store(port, 3).cas("k", Some(8), record(1, 4, 9, 5)).await;
+    assert_eq!(out, CasOutcome::Conflict(Some(current)));
+}
+
+#[tokio::test]
+async fn a_failed_condition_on_an_absent_record_is_a_conflict_with_none() {
+    let (s, n) = always(|| Reply::Err(400, "ConditionalCheckFailedException", json!({}))).await;
+    assert_eq!(
+        s.cas("k", Some(3), record(1, 1, 4, 5)).await,
+        CasOutcome::Conflict(None)
+    );
+    // A failed condition is final: the SDK does not retry it.
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn throttling_is_unknown_after_the_sdks_retries() {
+    let (s, n) =
+        always(|| Reply::Err(400, "ProvisionedThroughputExceededException", json!({}))).await;
+    assert!(matches!(
+        s.cas("k", Some(1), record(1, 1, 2, 5)).await,
+        CasOutcome::Unknown(_)
+    ));
+    // Each retry could have landed, so the outcome cannot be definite.
+    assert_eq!(n.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_server_error_is_unknown() {
+    let (s, _) = always(|| Reply::Err(500, "InternalServerError", json!({}))).await;
+    assert!(matches!(
+        s.cas("k", Some(1), record(1, 1, 2, 5)).await,
+        CasOutcome::Unknown(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_lost_response_is_unknown() {
+    let (s, _) = always(|| Reply::Drop).await;
+    assert!(matches!(
+        s.cas("k", Some(1), record(1, 1, 2, 5)).await,
+        CasOutcome::Unknown(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_missing_table_or_a_bad_request_is_fatal() {
+    for kind in [
+        "ResourceNotFoundException",
+        "ValidationException",
+        "AccessDeniedException",
+    ] {
+        let port = fake_dynamodb(handler(move |_, _| Reply::Err(400, kind, json!({})))).await;
+        let s = store(port, 3);
+        assert!(
+            matches!(
+                s.cas("k", Some(1), record(1, 1, 2, 5)).await,
+                CasOutcome::Fatal(_)
+            ),
+            "{kind}"
+        );
+        assert!(
+            matches!(s.read("k").await, Err(StoreError::Fatal(_))),
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_failures_are_transient_and_malformed_items_fatal() {
+    let (s, _) = always(|| Reply::Err(500, "InternalServerError", json!({}))).await;
+    assert!(matches!(s.read("k").await, Err(StoreError::Transient(_))));
+    let (s, _) = always(|| Reply::Drop).await;
+    assert!(matches!(s.read("k").await, Err(StoreError::Transient(_))));
+
+    // A fence stored as a string, the dynamodb-lock-rs bug class (P10).
+    let mut bad = item(&record(2, 4, 9, 77));
+    bad["fence"] = json!({"S": "4"});
+    let port = fake_dynamodb(handler(move |_, _| Reply::Ok(json!({"Item": bad.clone()})))).await;
+    assert!(matches!(
+        store(port, 3).read("k").await,
+        Err(StoreError::Fatal(_))
+    ));
+    // An absent item is a definite answer.
+    let (s, _) = always(|| Reply::Ok(json!({}))).await;
+    assert_eq!(s.read("k").await, Ok(None));
+}
+
+/// A one-item DynamoDB: PutItem with either of the store's two conditions,
+/// and GetItem. `lose_first_response`: the first PutItem is applied and then
+/// answered with a server error, as when the response is lost on the way
+/// back.
+fn one_item_table(
+    lose_first_response: bool,
+) -> (Handler, Arc<Mutex<Option<Value>>>, Arc<AtomicUsize>) {
+    let table = Arc::new(Mutex::new(None::<Value>));
+    let puts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (t, r) = (table.clone(), requests.clone());
+    let h = handler(move |op, body| {
+        let mut cur = t.lock().unwrap();
+        match op {
+            "GetItem" => match &*cur {
+                Some(i) => Reply::Ok(json!({"Item": i})),
+                None => Reply::Ok(json!({})),
+            },
+            "PutItem" => {
+                r.fetch_add(1, Ordering::SeqCst);
+                let cond = body["ConditionExpression"].as_str().unwrap_or("");
+                let holds = if cond.starts_with("attribute_not_exists") {
+                    cur.is_none()
+                } else {
+                    let want = &body["ExpressionAttributeValues"][":v"]["N"];
+                    cur.as_ref().is_some_and(|i| &i["version"]["N"] == want)
+                };
+                if !holds {
+                    let mut extra = json!({});
+                    if let Some(i) = &*cur {
+                        extra = json!({"Item": i});
+                    }
+                    return Reply::Err(400, "ConditionalCheckFailedException", extra);
+                }
+                *cur = Some(body["Item"].clone());
+                if lose_first_response && puts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Reply::Err(500, "InternalServerError", json!({}));
+                }
+                Reply::Ok(json!({}))
+            }
+            _ => Reply::Err(400, "ValidationException", json!({})),
+        }
+    });
+    (h, table, requests)
+}
+
+fn cfg() -> Config {
+    Config {
+        lease: Duration::from_secs(10),
+        max_clock_rate_error_ppm: 1_000,
+        max_pause: Duration::from_millis(500),
+        heartbeat_period: Duration::from_secs(2),
+        rpc_timeout: Duration::from_secs(2),
+        retry_backoff: Duration::from_millis(50),
+    }
+}
+
+#[tokio::test]
+async fn an_sdk_retry_that_conflicts_with_its_own_write_still_acquires() {
+    // The first attempt lands and its response is lost; the SDK retries,
+    // the condition now fails, and the conflict carries the client's own
+    // write. The client recognises its writer nonce (spec 3.1 step 5, Veil
+    // mutation 7) instead of waiting a lease against itself.
+    let (h, table, puts) = one_item_table(true);
+    let port = fake_dynamodb(h).await;
+    let client = LockClient::with_owner(store(port, 3), cfg(), 1).unwrap();
+    let lease = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.acquire("k", Duration::from_secs(1)),
+    )
+    .await
+    .expect("acquire waited a lease against its own write")
+    .unwrap()
+    .expect("not acquired");
+    assert_eq!(lease.fence(), 1);
+    assert_eq!(table.lock().unwrap().as_ref().unwrap()["owner"]["N"], "1");
+    // The SDK did retry: the second attempt is the one that conflicted.
+    assert_eq!(puts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_same_retry_without_the_lost_response_is_a_plain_acquire() {
+    let (h, _, _) = one_item_table(false);
+    let port = fake_dynamodb(h).await;
+    let client = LockClient::with_owner(store(port, 3), cfg(), 1).unwrap();
+    let lease = client
+        .acquire("k", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.fence(), 1);
+}
+
+fn guard() -> FenceGuard {
+    FenceGuard {
+        key: "k".into(),
+        owner: 1,
+        fence: 4,
+    }
+}
+
+fn a_put() -> Vec<TransactWriteItem> {
+    let put = Put::builder()
+        .table_name("resource")
+        .set_item(Some(HashMap::from([(
+            "id".to_string(),
+            AttributeValue::S("r".into()),
+        )])))
+        .build()
+        .unwrap();
+    vec![TransactWriteItem::builder().put(put).build()]
+}
+
+async fn fenced_with(reply: fn() -> Reply) -> FencedOutcome {
+    let port = fake_dynamodb(handler(move |_, _| reply())).await;
+    store(port, 3).fenced(&guard(), a_put()).await
+}
+
+#[tokio::test]
+async fn fenced_writes_to_the_lock_table_are_refused_unsent() {
+    let item = HashMap::from([("key".to_string(), AttributeValue::S("other".into()))]);
+    let put = |table: &str| {
+        let p = Put::builder()
+            .table_name(table)
+            .set_item(Some(item.clone()))
+            .build()
+            .unwrap();
+        vec![TransactWriteItem::builder().put(p).build()]
+    };
+    let delete = Delete::builder()
+        .table_name("locks")
+        .set_key(Some(item.clone()))
+        .build()
+        .unwrap();
+    let update = Update::builder()
+        .table_name("locks")
+        .set_key(Some(item.clone()))
+        .update_expression("SET #o = :o")
+        .build()
+        .unwrap();
+    let (s, requests) = always(|| Reply::Ok(json!({}))).await;
+    for items in [
+        put("locks"),
+        put("arn:aws:dynamodb:us-east-1:123456789012:table/locks"),
+        [a_put(), put("locks")].concat(),
+        vec![TransactWriteItem::builder().delete(delete).build()],
+        vec![TransactWriteItem::builder().update(update).build()],
+    ] {
+        assert!(matches!(
+            s.fenced(&guard(), items).await,
+            FencedOutcome::Fatal(_)
+        ));
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    // A condition check on the lock table, and writes elsewhere, go through.
+    let check = ConditionCheck::builder()
+        .table_name("locks")
+        .set_key(Some(item.clone()))
+        .condition_expression("attribute_exists(#k)")
+        .build()
+        .unwrap();
+    let items = [
+        a_put(),
+        vec![TransactWriteItem::builder().condition_check(check).build()],
+    ]
+    .concat();
+    assert_eq!(s.fenced(&guard(), items).await, FencedOutcome::Applied);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn fenced_write_outcomes() {
+    // The lock check (the first item) failed: the session no longer holds
+    // the lock.
+    assert_eq!(
+        fenced_with(|| Reply::Err(
+            400,
+            "TransactionCanceledException",
+            json!({"CancellationReasons": [{"Code": "ConditionalCheckFailed"}, {"Code": "None"}]})
+        ))
+        .await,
+        FencedOutcome::Rejected
+    );
+    // Cancelled for another reason: nothing applied, retry.
+    assert!(matches!(
+        fenced_with(|| Reply::Err(
+            400,
+            "TransactionCanceledException",
+            json!({"CancellationReasons": [{"Code": "None"}, {"Code": "TransactionConflict"}]})
+        ))
+        .await,
+        FencedOutcome::Retry(_)
+    ));
+    // A condition on the caller's own item failed, not the lock check: the
+    // session still holds the lock, so this is not a rejection.
+    assert!(matches!(
+        fenced_with(|| Reply::Err(
+            400,
+            "TransactionCanceledException",
+            json!({"CancellationReasons": [{"Code": "None"}, {"Code": "ConditionalCheckFailed"}]})
+        ))
+        .await,
+        FencedOutcome::Retry(_)
+    ));
+    assert_eq!(
+        fenced_with(|| Reply::Ok(json!({}))).await,
+        FencedOutcome::Applied
+    );
+    assert!(matches!(
+        fenced_with(|| Reply::Err(500, "InternalServerError", json!({}))).await,
+        FencedOutcome::Unknown(_)
+    ));
+    assert!(matches!(
+        fenced_with(|| Reply::Drop).await,
+        FencedOutcome::Unknown(_)
+    ));
+    assert!(matches!(
+        fenced_with(|| Reply::Err(400, "ResourceNotFoundException", json!({}))).await,
+        FencedOutcome::Fatal(_)
+    ));
+}
+
+#[test]
+fn a_key_attribute_that_names_a_record_field_is_refused() {
+    for field in [
+        "owner", "fence", "version", "released", "writer", "lease_ms",
+    ] {
+        let r = std::panic::catch_unwind(|| store(1, 1).with_key_attribute(field));
+        assert!(r.is_err(), "{field} was accepted as the key attribute");
+    }
+    // Any other name is fine.
+    let _ = store(1, 1).with_key_attribute("lock_id");
+}

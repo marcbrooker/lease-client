@@ -1,0 +1,50 @@
+[package]
+name = "lock-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lease-based distributed lock client for DynamoDB and Aurora DSQL, driving the verified lock-core state machine"
+
+[features]
+default = []
+dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb"]
+dsql = [
+  "dep:aws-config",
+  "dep:aws-sdk-dsql",
+  "dep:tokio-postgres",
+  "dep:tokio-postgres-rustls",
+  "dep:rustls",
+  "dep:webpki-roots",
+]
+# Test-only hooks for the real-DSQL race tests (tests/dsql.rs). Not part of
+# the API and not semver-stable; never enable this in a production build.
+dsql-test-hooks = ["dsql"]
+# Simulation-only hooks for crates/lock-sim (seeded nonces). Not part of the
+# API; never enable this in a production build.
+sim-hooks = []
+
+[dependencies]
+lock-core = { path = "../lock-core" }
+tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
+rand = { version = "0.9", features = ["std_rng"] }
+
+aws-config = { version = "1.13", optional = true, features = ["behavior-version-latest"] }
+aws-sdk-dynamodb = { version = "1.140", optional = true }
+aws-sdk-dsql = { version = "1.83", optional = true }
+tokio-postgres = { version = "0.7.18", optional = true }
+tokio-postgres-rustls = { version = "0.14", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "1.0", optional = true }
+
+# The raw monotonic clock (CLOCK_MONOTONIC_RAW), without unsafe code.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["full", "test-util"] }
+proptest = "1.12"
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

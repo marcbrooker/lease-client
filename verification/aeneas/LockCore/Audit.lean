@@ -1,0 +1,15 @@
+/-
+Axiom audit. `scripts/verify-aeneas.sh` fails if any theorem below depends on
+`sorryAx`. The expected axioms are `propext`, `Classical.choice` and
+`Quot.sound`.
+-/
+import LockCore.Proofs
+
+#print axioms LockCore.step_spec
+#print axioms LockCore.step_release_spec
+#print axioms LockCore.hold_window_spec
+#print axioms LockCore.holdSafe_lt_lease
+#print axioms LockCore.decide_spec
+#print axioms LockCore.is_valid_spec
+#print axioms LockCore.observe_spec
+#print axioms LockCore.own_write_spec

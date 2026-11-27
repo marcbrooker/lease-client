@@ -1,0 +1,425 @@
+# Lock client: properties and assumptions
+
+Status: draft, 2026-11-24.
+
+This document states what the lock client promises, what it assumes about
+the world, and which layer of the verification story carries each claim. It
+is written before any implementation so that the models and proofs have a
+fixed target.
+
+The design follows
+[amazon-dynamodb-lock-client](https://github.com/awslabs/amazon-dynamodb-lock-client)
+in spirit: leases, heartbeats, and expiry judged only by elapsed local time,
+never by comparing clocks. It differs where the Java client leaves a property
+unprovable or a known bug class open. Each difference is marked **(change)**.
+
+## 1. System model
+
+### 1.1 Participants
+
+- **Clients.** Each client is a sequential state machine. It can crash at any
+  point and restart with no memory. It can pause for an unbounded time
+  (garbage collection, VM preemption, a blocked thread) unless an assumption
+  below bounds the pause.
+- **Lock sessions.** Each successful acquisition starts a new session. A
+  session is identified by `(client_id, fence)`, which is unique because
+  `fence` is unique per acquisition (see 2.2).
+- **The store.** One table in one DynamoDB region, or one Aurora DSQL
+  cluster. It holds one record per lock key.
+- **The network.** Requests and responses may be delayed arbitrarily, lost, or
+  duplicated by retries. A request whose response never arrives may still be
+  applied later, after the client has moved on.
+
+### 1.2 The lock record
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key` | string | Lock name (partition key / primary key). |
+| `owner` | string | Client id of the session that last acquired the lock. |
+| `fence` | u64 | Version at which the current session acquired the lock. The fencing token. |
+| `version` | u64 | Incremented by every write. Waiters watch it to detect a live holder. **(change)** The Java client uses a random UUID. |
+| `lease_ms` | u64 | Lease duration the holder promises to heartbeat within. |
+| `released` | bool | The holder released the lock. |
+| `writer` | u64 | Random nonce of the request that produced this version. **(change)** Used to resolve ambiguous outcomes (3.4). |
+| `data` | bytes | Optional user payload. |
+
+Invariant of the encoding: `fence <= version`, and `fence == version` right
+after an acquisition.
+
+The protocol never deletes a record. **(change)** Deleting a record on
+release, as the Java client can, resets `version` and breaks fence
+monotonicity. A table TTL that deletes records also breaks it, so TTL
+cleanup must be limited to records whose `released` flag is set and whose
+last write is older than any fenced resource's retention; this is an
+operational assumption (A7), not something the client can check.
+
+### 1.3 The abstract store interface
+
+Both backends implement one interface. Everything above it is shared.
+
+```text
+read(key)                          -> Record | Absent | Error
+cas(key, expect: Version|Absent, new: Record)
+                                   -> Ok
+                                    | Conflict(current: Record | Absent)
+                                    | Unknown
+fenced(key, session, ops)          -> Ok | Conflict | Unknown
+```
+
+- `read` is linearizable.
+- `cas` applies `new` atomically if and only if the record's current version
+  equals `expect` (or the record is absent and `expect` is `Absent`). It is
+  linearizable. `Conflict` means the write was definitely not applied and
+  carries the record as it was when the condition failed. `Unknown` means the
+  write may or may not have been applied, now or at any later time.
+- `fenced` applies `ops` to other rows in the same store atomically with a
+  check that the lock record still names `session` and is not released. It is
+  serializable with respect to every `cas` on the lock record.
+
+Backend mapping:
+
+| Interface | DynamoDB | DSQL |
+|---|---|---|
+| `read` | `GetItem` with `ConsistentRead=true` | `SELECT` in its own transaction |
+| `cas` | `PutItem` with `ConditionExpression` on `version` (or `attribute_not_exists(key)`), `ReturnValuesOnConditionCheckFailure=ALL_OLD` | `UPDATE ... WHERE key=$1 AND version=$2` (or `INSERT ... ON CONFLICT DO NOTHING`), autocommit; 0 rows -> `Conflict` after a re-read |
+| `fenced` | `TransactWriteItems` with a `ConditionCheck` on the lock item | One transaction that **writes** the lock row (`SELECT ... FOR UPDATE`, or a no-op `UPDATE`) before the resource writes |
+| `Unknown` | Timeout, connection reset, 5xx after the request may have been sent | Connection lost during `COMMIT` |
+
+DSQL serialization failures (`40001`) and DynamoDB
+`TransactionCanceledException` with a `ConditionalCheckFailed` reason are
+definite failures, not `Unknown`. A definite failure is reported as `Conflict`
+only if the condition itself failed. If a DSQL `cas` statement fails (with
+`40001` or another server error) while the re-read record still matches the
+expected version, `cas` reports `Unknown`. A `Conflict` carrying a record at
+the expected version would make a holder report `Lost` while the store still
+names it.
+
+## 2. Properties
+
+Each property names the layer that is meant to establish it: **V** is the
+Veil protocol model (`verification/veil/`), **A** is the Aeneas proof of the
+Rust core (`verification/aeneas/`), **K** is a Kani or proptest harness, **T**
+is deterministic simulation and conformance testing against real services.
+
+### P1. Mutual exclusion (timing-dependent) — V
+
+At any real time, at most one client believes it holds a given lock *and*
+judges its lease valid.
+
+This holds only under assumptions A1–A4. It is the property most users think
+they are getting, and the one most likely to fail in production, because A3
+(bounded pauses) is routinely violated.
+
+### P2. Fence monotonicity (unconditional) — V
+
+If session S2 acquires the lock after session S1 did, then
+`S2.fence > S1.fence`. The store's `fence` never decreases.
+
+This holds with no timing assumptions, for any interleaving, crash, pause or
+duplicate delivery. It needs only A5 (linearizable `cas`) and A7 (no
+deletes).
+
+### P3. Fenced effects are totally ordered (unconditional) — V
+
+Every `fenced` operation that succeeds was issued by the session the store
+named as owner when the operation took effect. The fences of successful
+`fenced` operations, in commit order, are non-decreasing. Once a later session
+has acquired the lock, no `fenced` operation from an earlier session
+succeeds.
+
+**(change)** This is the property that gives real mutual exclusion for
+resources in the same store, independent of clocks. The library should make
+it the recommended path.
+
+### P4. Only the owner releases or renews — V
+
+A `cas` that sets `released` or bumps `version` without changing `fence`
+succeeds only when issued by the session that owns the record.
+
+### P5. No spurious loss — V, T
+
+If a client concludes it has lost (or failed to acquire) a lock because of a
+`Conflict`, the store does not, at that moment, hold a write by a request the
+client still tracks. In particular a client must not discard a lock it holds
+because a retried write failed its condition against the client's own earlier
+write (see 3.4).
+
+Narrowed on 2026-11-24 (`docs/refinement.md`). The client knows the send time
+only of requests it still tracks: the current one and one earlier request
+whose outcome was `Unknown`. A write from an attempt it gave up on, from
+before a crash, or older than the tracked one can land and name the client.
+While acquiring, the client does not recognise it, waits out one lease, and
+takes the lock back from itself. That is safe but costs one lease.
+
+A holder does recognise it. A record that names the holder's session (its
+owner and fence, unreleased) can only have been written by that session, so
+a heartbeat whose condition fails against such a record keeps the lock at the
+record's version. The lease keeps its old start, the send time of the write
+that produced the version the holder knew: the untracked write was sent after
+that write, so the old start is conservative.
+
+### P6. Ambiguous outcomes converge — V, A
+
+After `Unknown`, the client either learns the true outcome by reading the
+record (comparing `owner`, `fence` and `writer`) or keeps treating the lock
+as possibly held by itself until the lease could have expired. It never
+assumes an `Unknown` write failed and acts on that assumption in a way that
+could violate P1–P5.
+
+### P7. Conservative lease timing — V, A
+
+- The holder's lease runs from the local time it **sent** the write that
+  produced the current version, not from when the response arrived.
+- A waiter's timer runs from the local time it **received** the read that
+  showed the version, not from when it sent the read.
+- When a write's outcome was resolved by a read (3.4), the lease runs from the
+  send time of the request whose nonce appears in `writer`, not from the most
+  recent request.
+
+The Veil model checks that each rule is necessary: flipping any one of them
+produces a P1 counterexample.
+
+### P8. Acquire returns by its deadline — A
+
+`acquire(deadline)` returns `Acquired`, `NotAcquired` or `Error` no later than
+`deadline + rpc_timeout` on the local clock. It never issues a request whose
+timeout would end after that bound. This is a property of the sequential
+core alone and does not depend on the store.
+
+The core reads time in whole milliseconds and gives up once `now > deadline`,
+so after a request fails at the deadline the client may wait until
+`deadline + 1 ms` to see it pass. `rpc_timeout` must therefore be at least
+1 ms; the client rejects a shorter one. Timer resolution and scheduling delay
+come on top of the bound, as they do for any timeout.
+
+The local clock is CLOCK_MONOTONIC_RAW, but the request timeout is a tokio
+timer on CLOCK_MONOTONIC, which NTP slews. While the slewed clock runs slow by
+a fraction ρ, a request that times out after `rpc_timeout` on the timer has
+taken up to `rpc_timeout / (1 - ρ)` on the local clock, so acquire can return
+up to `rpc_timeout · ρ / (1 - ρ)` after the bound. With ntpd's 500 ppm slew
+limit that is 1 ms for a 2 s timeout; with chrony's default `maxslewrate` of
+83,333 ppm it is 182 ms. `max_clock_rate_error_ppm` is the configured bound
+on ρ (`Config`).
+
+### P9. Holder-crash progress (bounded liveness) — V (as reachability), T
+
+If the holder crashes and a single waiter keeps trying, the waiter acquires
+the lock within `lease * (1+ρ)/(1-ρ) + poll_interval + 2 * rpc_timeout` of
+local time, assuming the store answers within `rpc_timeout`. This is stated as
+a bounded-time property so that it is a safety property and can be checked
+without fairness. The client polls once per `heartbeat_period`, so that is its
+`poll_interval`; `a_waiter_takes_over_within_p9_after_a_holder_crash` tests
+the bound for a holder that heartbeats and then crashes.
+
+### P10. Encoding round-trips and fails closed — K, T
+
+`decode(encode(r)) == r` for every record. `decode` rejects a record with a
+missing, mistyped or out-of-range field instead of substituting a default. A
+waiter that reads an undecodable record reports an error and does not steal
+the lock.
+
+This is the class of the dynamodb-lock-rs bug confirmed on real DynamoDB on
+2026-11-22: `leaseDuration` came back as a Number, the crate read only the
+String form, and a waiter blocked far past its deadline. No protocol proof
+catches this; a round-trip proof plus a conformance test does.
+
+## 3. The protocol, in enough detail to model
+
+Constants shared by every client using a lock: lease `L`, maximum clock rate
+error `ρ`, maximum check-to-effect delay `δ`.
+
+### 3.1 Acquire
+
+1. Read the record. Record the local time `t_obs` **after** the response
+   arrives.
+2. If absent or `released`: `cas(expect = observed version or Absent,
+   new = {owner: me, fence: v+1, version: v+1, released: false, writer: n})`,
+   recording send time `t_send(n)`.
+3. If a read shows the record written by one of this attempt's outstanding
+   nonces (a write that returned `Unknown` and landed later), the client
+   holds the lock with lease start `t_send` of that write, as in 3.4.
+   Otherwise, if held by someone else at version `v`: wait, re-reading every poll
+   interval (the heartbeat period). If the version changes, restart the timer
+   from the new read. Without the polls, a holder that heartbeats and then
+   crashes costs a second lease: the write at the end of the first one
+   expects the old version and conflicts. Once
+   local time `t_obs + L` has passed with the version unchanged, `cas(expect =
+   v, new = {owner: me, fence: v+1, ...})`.
+4. On `Ok`, the client holds the lock with lease start `t_send(n)`.
+5. On `Conflict(current)`: if `current.writer` is one of this session's
+   outstanding nonces, treat as `Ok` with lease start `t_send(current.writer)`
+   (P5). Otherwise go to step 1 with `current` as the observation.
+6. On `Unknown`: read and resolve as in 3.4.
+7. Give up when the next step could not complete before the deadline (P8).
+
+### 3.2 Holding and heartbeats
+
+The holder judges its lease valid while local elapsed time since lease start
+is at most `H`, the largest whole number of milliseconds with
+
+```text
+(H + 1) / (1 - ρ) + δ  <=  (L - 1) / (1 + ρ)
+```
+
+for the lease `L` rounded down and the pause bound `δ` rounded up to whole
+milliseconds. Roughly, `H = (1 - ρ) * (L / (1 + ρ) - δ)`, less about 2 ms.
+
+Derivation. The holder sends the write at real time `r_s`. Any waiter that
+observes the resulting version starts its timer at real time `r_0 >= r_s`. A
+waiter's wait of `L` local time lasts at least `L / (1+ρ)` real time. A
+holder's check at local elapsed `e <= H` happens at most `H / (1-ρ)` real time
+after `r_s`, and its effect lands at most `δ` later. Requiring
+`H / (1-ρ) + δ <= L / (1+ρ)` gives the bound in continuous time. The client's
+clocks count whole milliseconds, which costs one millisecond on each side:
+`is_valid` still holds until local elapsed `H + 1` (exclusive), and a waiter's
+reading of its start time can be up to 1 ms late, so its wait can be as short
+as `(L - 1) / (1+ρ)`. The inequality above includes both.
+
+`lock_core::hold_window` computes `H` in integers, and `hold_window_spec`
+(Aeneas) proves it is exactly the largest `H` satisfying the inequality, with
+no overflow. `holdSafe_lt_lease` proves such an `H` is below `L`, the Veil
+model's `holdMax < waitMin` for the identifications the refinement makes
+(`holdMax` = `H`, `waitMin` = `L`). The step from the inequality to the
+real-time argument above, over continuous time with drifting clocks, is
+not mechanised.
+
+The formula before this proof, `floor((1 - ρ) * (floor(L / (1 + ρ)) - δ))`,
+allowed `H` one or two milliseconds too large once millisecond rounding is
+counted: with no network latency at all, a holder's last valid instant could
+fall after a fast waiter took over.
+
+A heartbeat is `cas(expect = my version, new = same owner and fence, version
++ 1, writer: n)`. Its lease start is `t_send(n)` on `Ok`. While a heartbeat is
+outstanding the holder keeps its previous lease start.
+
+### 3.3 Release
+
+The holder stops treating the lock as held **before** sending the release.
+Then `cas(expect = my version, new = released: true, version + 1)`. Any
+outcome ends the session.
+
+A release sent while a heartbeat is still unresolved (3.4) would have no
+version to expect, so the client waits for the resolution first, but only
+while the lease is valid. If it is still unresolved when the lease runs out,
+the client abandons it and sends no release; the lock expires on its own.
+Release only shortens the wait of the next acquirer, so giving it up costs
+liveness, never safety. The core makes this decision (`NotReleased`), and
+`step_release_spec` proves that a pending release sends no heartbeat and
+reads only while the lease is valid.
+
+Without a release pending the same bound applies: a heartbeat still
+unresolved when the lease runs out ends the session (`Expired`, reported as
+`LeaseStatus::Expired`), so a holder is told its lease is gone instead of
+reading forever. The cost is small: if the heartbeat did land, its lease
+would date from its own send time, at most about one heartbeat period after
+the old lease start, so giving up at the old lease's end forfeits at most
+that much lease to a store that comes back just in time.
+
+### 3.4 Resolving `Unknown`
+
+Read the record.
+
+- If `owner/fence` name this session and `writer` is one of this session's
+  outstanding nonces: the write (or an earlier duplicate) landed. The lease
+  starts at `t_send(writer)`.
+- If `owner/fence` name this session but `version` is still the expected one:
+  the write has not landed yet and may land later. Keep the old lease start
+  and retry with a fresh nonce.
+- Otherwise the session is lost (for heartbeats) or the acquire did not
+  succeed (for acquires). An old request may still land later. That is safe:
+  it can only succeed if nobody else has written since, and the resulting
+  orphaned lease expires on its own.
+
+### 3.5 Fenced writes
+
+`fenced(key, session, ops)` as defined in 1.3. A fenced write does not depend
+on the holder's lease being valid: if the store still names the session, the
+write is correct even after the lease has expired, because no other session
+can have acquired the lock.
+
+For resources outside the store, the client passes `fence` to the resource,
+which must reject any write with a fence lower than the highest it has seen.
+That check is the resource's responsibility and is outside this library.
+
+## 4. Assumptions
+
+| # | Assumption | Needed by | How it could fail |
+|---|---|---|---|
+| A1 | Each client's monotonic clock runs at a rate within `[1-ρ, 1+ρ]` of real time. | P1, P9 | Suspended VMs whose monotonic clock jumps; misconfigured NTP slewing. |
+| A2 | `L`, `ρ` and `δ` are the same for every client of a lock. `L` is read from the record; `ρ` and `δ` are configuration. | P1 | Clients deployed with different configs. |
+| A3 | Between a holder's validity check and the effect of the action it guards, at most `δ` real time passes. | P1 only | GC pauses, preemption, slow I/O. This is the assumption real systems violate. P2 and P3 do not need it. |
+| A4 | The holder measures from send time and waiters from receive time (P7). | P1 | Implementation bug; checked by A and V. |
+| A5 | `read` and `cas` are linearizable on a single record. | all | DynamoDB global tables with multi-region eventual consistency (last writer wins); reads without `ConsistentRead`. |
+| A6 | `fenced` is serializable with every `cas` on the lock record. | P3 | DSQL fenced transaction that only reads the lock row (snapshot isolation write skew, see 5). |
+| A7 | Lock records are never deleted while any session or fenced resource might still use their fence. | P2, P3 | Table TTL, manual cleanup, `deleteOnRelease`. |
+| A8 | SDK retries either are disabled for `cas`, or the client resolves `Conflict` by `writer` nonce (3.1 step 5). | P5 | Default SDK retry policy with naive conflict handling. |
+| A9 | Nonces are unique per request. | P5, P6, P7 | Weak randomness; nonce reuse after restart. 64 random bits is enough. |
+
+## 5. Backend notes
+
+### DynamoDB
+
+- Single-region tables only for P1–P5. Global tables in their default
+  multi-region eventual consistency mode resolve conflicts by last writer
+  wins, so conditional writes in different regions can both succeed. Whether
+  multi-region strong consistency (MRSC) mode gives linearizable conditional
+  writes is an open question to check before claiming it. MRSC tables
+  [reject transaction operations](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/multi-region-strong-consistency-gt.html),
+  so `fenced` (and P3) is unavailable there in any case.
+- `GetItem` must use `ConsistentRead=true`.
+- Store all integers as `N` and parse them strictly (P10).
+
+### DSQL
+
+- DSQL uses optimistic concurrency control at snapshot isolation. A single
+  `UPDATE ... WHERE version = $v` is a correct `cas`: concurrent writers of
+  the same row conflict at commit, and the loser gets `40001`.
+- A transaction that reads the lock row and writes a different row does not
+  conflict with a concurrent steal, because snapshot isolation only checks
+  write-write conflicts. That is write skew, and it breaks P3. The fenced
+  transaction must make the lock row part of its write set. The Veil model
+  has a flag for this so the counterexample is on record.
+- An interrupted `COMMIT` is `Unknown`, as above.
+
+## 6. Trusted base
+
+The proofs do not cover, and the system trusts:
+
+- The DynamoDB and DSQL services implementing the semantics in 1.3.
+- The AWS SDK and its retry configuration (A8), the HTTP stack, and TLS.
+- The tokio runtime and the OS monotonic clock (A1).
+- The thin adapters that map SDK calls and errors to the abstract interface.
+  These are covered by tests (T), not proofs.
+- Charon, Aeneas, the Rust compiler, the Lean kernel, Veil, and the SMT
+  solvers Veil calls (when `veil.smt.trust` is on).
+- The correspondence between the Veil model's client transitions and the Rust
+  core. Closing that gap is the purpose of the Aeneas layer (7).
+
+## 7. Verification layers
+
+1. **Veil protocol model** (`verification/veil/LockClient/Protocol.lean`).
+   Clients, the store, delayed and duplicated requests, crashes, real time.
+   Model-checked for P1–P7 on small instances. Design flags reintroduce known
+   bad choices, and each flag must produce a counterexample; that shows the
+   model is sensitive enough to catch them. P2 and P3 are also proved for
+   every size with an inductive invariant (`scripts/veil_spec.py`, proofs
+   reconstructed for the Lean kernel), and P1 by a larger one whose
+   verification conditions cvc5 checks without Lean proofs; P5 is
+   model-checked only.
+2. **Rust core, sans-IO.** A pure `step(state, event, now) -> (state,
+   commands)` per lock handle. No async, no SDK, no clock reads.
+3. **Aeneas.** Charon and Aeneas translate the core to Lean. Proofs there show
+   panic freedom, P8, and the local parts of P6 and P7. A refinement proof
+   (`verification/refinement`, `docs/refinement.md`) shows that each step of
+   the extracted `step` implements a Veil client transition, and
+   (`Runs.lean`) that every run of the core inside the model's environment
+   is matched by a run of the model.
+4. **Adapters and conformance.** Thin DynamoDB and DSQL adapters, tested
+   against the real services and against fakes that inject `Unknown`, delayed
+   application and SDK-style retries.
+5. **Deterministic simulation** (`crates/lock-sim`, `docs/simulation.md`).
+   Many clients over a simulated network and store, with faults, checked by
+   oracles for P1, P2 and P3 and for applied-but-unacknowledged writes. A
+   monitor replays traced runs through the Veil model's own executable
+   transitions and checks the refinement relation at every step
+   (`docs/simulation.md`, "The model monitor").

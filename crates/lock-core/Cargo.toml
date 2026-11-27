@@ -1,0 +1,15 @@
+[package]
+name = "lock-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-IO decision core of the lock client (Aeneas spike)"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+# `charon` is set only by scripts/extract-lean.sh, which drops the derived
+# Debug/PartialEq impls so the extracted Lean model needs no core::fmt axioms.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(charon)'] }

@@ -1,0 +1,24 @@
+/-
+Axiom audit. scripts/check-refinement.sh fails if any theorem below depends
+on `sorryAx`. The expected axioms are `propext`, `Classical.choice` and
+`Quot.sound`.
+-/
+import LockRefinement.Simulation
+import LockRefinement.Runs
+import LockRefinement.Invariants
+
+#print axioms LockRefinement.step_sim
+#print axioms LockRefinement.decide_sim
+#print axioms LockRefinement.own_case
+#print axioms LockRefinement.lost_case
+#print axioms LockRefinement.is_valid_sim
+#print axioms LockRefinement.env_same
+#print axioms LockRefinement.next_split
+#print axioms LockRefinement.run_R
+#print axioms LockRefinement.run_reachable
+#print axioms LockRefinement.run_core
+#print axioms LockRefinement.run_restart
+#print axioms LockRefinement.run_is_valid
+#print axioms LockRefinement.reachable_inv
+#print axioms LockRefinement.reachable_fencing
+#print axioms LockRefinement.run_fencing
