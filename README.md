@@ -590,6 +590,12 @@ Separately:
   assembles. The frame lemma `env_same` shows that no other model action
   changes what the relation reads of client `c`. `next_split` shows those
   actions and `c`'s together are all 23 of the model's.
+- **Several cores in one run** (`MultiRuns.lean`). `MultiRun` puts a Rust
+  core at every client in a chosen set, each with its own configuration.
+  Each core's steps are environment steps to the others, so every core is
+  on a `Run` of its own (`multiRun_run`): each stays related to its client,
+  and P2, P3 and P4 hold along the whole run (`multiRun_fencing`,
+  `multiRun_owner_only`).
 
 **Evidence the proofs constrain behaviour.** `python3
 scripts/proof_mutants.py` (about 20 minutes) applies each of these small
@@ -853,8 +859,8 @@ produces a counterexample:
   They are proved on one module, whose verification conditions cvc5 checks
   without Lean proofs. P2, P3 and P4 are proved for all sizes with
   kernel-checked proofs.
-- **The run theorem has one core in it.** The other clients in a run are
-  the model's. It holds at any model time bound. For P2, P3 and P4, the step
+- **The run theorems hold at any model time bound.** A run can have one
+  core or several (`MultiRun`); the other clients are the model's. For P2, P3 and P4, the step
   from "reachable in the model" to "satisfies the property" is a theorem
   (`run_fencing`, `run_owner_only`). For P1 and P5 it is not yet, since
   their invariant is proved on a separate module.

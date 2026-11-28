@@ -6,6 +6,7 @@ on `sorryAx`. The expected axioms are `propext`, `Classical.choice` and
 import LockRefinement.Simulation
 import LockRefinement.Runs
 import LockRefinement.Invariants
+import LockRefinement.MultiRuns
 
 #print axioms LockRefinement.step_sim
 #print axioms LockRefinement.decide_sim
@@ -24,3 +25,8 @@ import LockRefinement.Invariants
 #print axioms LockRefinement.run_fencing
 #print axioms LockRefinement.reachable_owner_only
 #print axioms LockRefinement.run_owner_only
+#print axioms LockRefinement.multiRun_run
+#print axioms LockRefinement.multiRun_reachable
+#print axioms LockRefinement.multiRun_fencing
+#print axioms LockRefinement.multiRun_owner_only
+#print axioms LockRefinement.multiRun_is_valid

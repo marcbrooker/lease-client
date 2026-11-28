@@ -117,6 +117,20 @@ the frame lemma's proof constrains something: adding the response bit
 `rsOk` to what the environment must preserve makes it fail, at exactly
 `storeApply` and `sdkRetry`.
 
+### Several cores in one run
+
+`LockRefinement/MultiRuns.lean` puts a Rust core at every client in a set
+`Cores`, each with its own configuration (`MultiRun`). A core's step is
+followed by its client's own model actions, and the model may take any
+action that is no core's own. To any other core, a core's model actions are
+actions of another client, which `Run` already allows as environment steps.
+So every core of a `MultiRun` is on a `Run` of its own (`multiRun_run`),
+and every run theorem applies to all of them at once: each core stays
+related to its client, its lease check implies the model's `valid`
+(`multiRun_is_valid`), every model state is reachable
+(`multiRun_reachable`), and P2, P3 and P4 hold throughout
+(`multiRun_fencing`, `multiRun_owner_only`).
+
 ### Fencing along every run
 
 `LockRefinement/Invariants.lean` adds the fencing properties to those runs.
@@ -213,10 +227,6 @@ counter. That is a test of the hypotheses, not a proof of them.
 
 ## What is not covered yet
 
-- **One core at a time.** A run puts one Rust core in the model, and the
-  other clients are the model's clients. Each real client is a run of this
-  kind on its own, but there is no single theorem with several cores in one
-  run.
 - **Which instance the properties were checked on.** The runs are runs of
   the model with clients as `u64` and any theory meeting `Good`. Time is
   bounded by the theory's `maxTime`, which is arbitrary. P2 and P3 carry
@@ -269,4 +279,7 @@ and with the assumption `fencedLocksRow` and the P2/P3 invariant.
 - `LockRefinement/Invariants.lean`: `vc_tr`, `reachable_inv`,
   `reachable_fencing`, `run_fencing`, `reachable_owner_only` and
   `run_owner_only`.
+- `LockRefinement/MultiRuns.lean`: `MultiRun`, a run with a core at every
+  client in a set, and `multiRun_run`, `multiRun_R`, `multiRun_reachable`,
+  `multiRun_fencing`, `multiRun_owner_only`, `multiRun_is_valid`.
 - `LockRefinement/Audit.lean`: axiom audit.
