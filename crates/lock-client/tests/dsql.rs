@@ -3,11 +3,12 @@
 //! ```sh
 //! LOCK_CLIENT_DSQL_ENDPOINT=<id>.dsql.us-west-2.on.aws AWS_REGION=us-west-2 \
 //! LOCK_CLIENT_DSQL_IAM_ARN=arn:aws:iam::<account>:role/<role> \
-//!   cargo test -p lock-client --features dsql-test-hooks --test dsql -- --ignored
+//!   cargo test -p distributed-lock-client --features dsql --test dsql -- --ignored
 //! ```
 //!
-//! The race tests need the test-only `dsql-test-hooks` feature (which implies
-//! `dsql`); with just `dsql`, only the life-cycle test is built.
+//! The race tests need the test hooks (`cfg(distributed_lock_test_hooks)`,
+//! which this repository's .cargo/config.toml sets); without them only the
+//! life-cycle test is built.
 //!
 //! Setup runs as `admin` (the caller needs `dsql:DbConnectAdmin`): it creates
 //! the tables `lock_client_it_records`, `lock_client_it_resource` and
@@ -21,8 +22,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lock_client::dsql::{DsqlAdmin, DsqlStore};
-use lock_client::*;
+use distributed_lock_client::dsql::{DsqlAdmin, DsqlStore};
+use distributed_lock_client::*;
 
 fn cfg() -> Config {
     Config {
@@ -142,7 +143,7 @@ async fn dsql_life_cycle() {
 }
 
 /// How the old holder's fenced transaction checks the lock row in `race`.
-#[cfg(feature = "dsql-test-hooks")]
+#[cfg(distributed_lock_test_hooks)]
 #[derive(Clone, Copy)]
 enum Check {
     /// `DsqlStore::fenced` itself: a no-op update of the lock row (A6).
@@ -154,7 +155,7 @@ enum Check {
 
 /// The read-only mutant of `DsqlStore::fenced`, as independent SQL on its own
 /// connection. Pauses after the lock-row read like `fenced_with_pause`.
-#[cfg(feature = "dsql-test-hooks")]
+#[cfg(distributed_lock_test_hooks)]
 async fn read_only_fenced(
     store: &DsqlStore,
     guard: &FenceGuard,
@@ -203,7 +204,7 @@ async fn read_only_fenced(
 /// The writes go to different rows of a log table, so the lock row is the
 /// only thing the two transactions could conflict on. Returns A's and B's
 /// outcomes and their fences.
-#[cfg(feature = "dsql-test-hooks")]
+#[cfg(distributed_lock_test_hooks)]
 async fn race(check: Check) -> (FencedOutcome, FencedOutcome, u64, u64) {
     let store_a = Arc::new(store().await);
     let store_b = Arc::new(store().await); // a separate connection
@@ -270,7 +271,7 @@ async fn race(check: Check) -> (FencedOutcome, FencedOutcome, u64, u64) {
     (out_a, out_b, guard_a.fence, guard_b.fence)
 }
 
-#[cfg(feature = "dsql-test-hooks")]
+#[cfg(distributed_lock_test_hooks)]
 #[tokio::test]
 #[ignore]
 async fn dsql_fenced_write_cannot_commit_after_a_takeover() {
@@ -291,7 +292,7 @@ async fn dsql_fenced_write_cannot_commit_after_a_takeover() {
 
 /// The same race with a fenced transaction that only reads the lock row. It
 /// must show the write skew, or the test above would not prove anything.
-#[cfg(feature = "dsql-test-hooks")]
+#[cfg(distributed_lock_test_hooks)]
 #[tokio::test]
 #[ignore]
 async fn dsql_read_only_lock_check_allows_write_skew() {
@@ -306,7 +307,7 @@ async fn dsql_read_only_lock_check_allows_write_skew() {
 
 /// The lock role has only the privileges a lock client needs: a fenced
 /// write that deletes lock records, and DDL, are refused.
-#[cfg(feature = "dsql-test-hooks")]
+#[cfg(distributed_lock_test_hooks)]
 #[tokio::test]
 #[ignore]
 async fn dsql_lock_role_is_least_privilege() {

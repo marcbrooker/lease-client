@@ -17,7 +17,7 @@ ACTUAL="$GENERATED_DIR/LockCore.lean"
 mkdir -p "$GENERATED_DIR"
 
 # A stale build can hide a cfg change from Charon.
-cargo clean -q -p lock-core --manifest-path "$ROOT/Cargo.toml"
+cargo clean -q -p distributed-lock-core --manifest-path "$ROOT/Cargo.toml"
 (
   cd "$ROOT/crates/lock-core"
   "$CHARON" cargo --preset=aeneas --rustc-arg=--cfg=charon \

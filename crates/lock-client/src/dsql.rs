@@ -23,7 +23,7 @@ use aws_config::SdkConfig;
 use aws_sdk_dsql::auth_token::{AuthTokenGenerator, Config as TokenConfig};
 use tokio::sync::{oneshot, Mutex};
 
-/// Where the `dsql-test-hooks` pause stops a fenced transaction: it signals
+/// Where the test-hooks pause (`cfg(distributed_lock_test_hooks)`) stops a fenced transaction: it signals
 /// the first channel and waits on the second. Without that feature nothing
 /// can construct one, so production fenced transactions never pause.
 type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
@@ -365,7 +365,7 @@ impl DsqlStore {
         tokio::spawn(async move { connect(&sdk, &endpoint, &region, Login::Role(&role)).await })
     }
 
-    #[cfg(feature = "dsql-test-hooks")]
+    #[cfg(distributed_lock_test_hooks)]
     async fn connect(&self) -> Result<Client, StoreError> {
         connect(
             &self.sdk,
@@ -515,9 +515,9 @@ impl DsqlStore {
     /// lock-row write and before the statements and commit, so a test can
     /// race a takeover against an open fenced transaction. It holds the
     /// store's connection until `resume` fires. Only built with the
-    /// non-default `dsql-test-hooks` feature, which production builds must
+    /// `distributed_lock_test_hooks` cfg, which production builds must
     /// not enable.
-    #[cfg(feature = "dsql-test-hooks")]
+    #[cfg(distributed_lock_test_hooks)]
     pub async fn fenced_with_pause(
         &self,
         guard: &FenceGuard,
@@ -532,13 +532,13 @@ impl DsqlStore {
     /// Test hook, not part of the API: a fresh connection outside the
     /// store's own, for tests that run SQL the store would never issue (such
     /// as the read-only lock check that A6 rules out). Only built with the
-    /// non-default `dsql-test-hooks` feature.
-    #[cfg(feature = "dsql-test-hooks")]
+    /// `distributed_lock_test_hooks` cfg.
+    #[cfg(distributed_lock_test_hooks)]
     pub async fn connect_for_tests(&self) -> Result<Client, StoreError> {
         self.connect().await
     }
 
-    #[cfg(feature = "dsql-test-hooks")]
+    #[cfg(distributed_lock_test_hooks)]
     async fn pause(p: Option<Pause>) {
         if let Some((reached, resume)) = p {
             let _ = reached.send(());
@@ -546,7 +546,7 @@ impl DsqlStore {
         }
     }
 
-    #[cfg(not(feature = "dsql-test-hooks"))]
+    #[cfg(not(distributed_lock_test_hooks))]
     async fn pause(_: Option<Pause>) {}
 
     async fn fenced_inner(

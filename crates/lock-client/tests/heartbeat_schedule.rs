@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lock_client::*;
+use distributed_lock_client::*;
 use tokio::time::Instant;
 
 const MS: fn(u64) -> Duration = Duration::from_millis;

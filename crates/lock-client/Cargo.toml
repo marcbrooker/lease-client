@@ -1,10 +1,18 @@
 [package]
-name = "lock-client"
+name = "distributed-lock-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Lease-based distributed lock client for DynamoDB and Aurora DSQL, driving the verified lock-core state machine"
+repository.workspace = true
+homepage.workspace = true
+description = "Lease-based distributed lock client for Amazon DynamoDB and Aurora DSQL, with fencing tokens, driving a state machine proved to refine a Veil protocol model"
+readme = "../../README.md"
+keywords = ["lock", "lease", "dynamodb", "dsql", "distributed"]
+categories = ["concurrency", "database", "asynchronous"]
+
+[package.metadata.docs.rs]
+features = ["dynamodb", "dsql"]
 
 [features]
 default = []
@@ -17,15 +25,16 @@ dsql = [
   "dep:rustls",
   "dep:webpki-roots",
 ]
-# Test-only hooks for the real-DSQL race tests (tests/dsql.rs). Not part of
-# the API and not semver-stable; never enable this in a production build.
-dsql-test-hooks = ["dsql"]
-# Simulation-only hooks for crates/lock-sim (seeded nonces). Not part of the
-# API; never enable this in a production build.
-sim-hooks = []
+# Test and simulation hooks (seeded nonces, step and validity observers, a
+# skewed clock, a paused DSQL transaction) are not features: a feature can be
+# turned on by any crate in a dependency graph. They are behind the
+# `distributed_lock_test_hooks` cfg, which this repository's
+# .cargo/config.toml sets for its own builds and a published build never has.
 
 [dependencies]
-lock-core = { path = "../lock-core" }
+# An implementation detail, pinned exactly: its types appear in this crate's
+# API, and the two are released together at the same version.
+lock-core = { package = "distributed-lock-core", version = "=0.1.0", path = "../lock-core" }
 tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
 rand = { version = "0.9", features = ["std_rng"] }
 
@@ -48,3 +57,4 @@ serde_json = "1"
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(distributed_lock_test_hooks)'] }

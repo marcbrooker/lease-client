@@ -20,8 +20,8 @@ use aws_sdk_dynamodb::config::{Credentials, Region};
 use aws_sdk_dynamodb::types::{
     AttributeValue, ConditionCheck, Delete, Put, TransactWriteItem, Update,
 };
-use lock_client::dynamodb::DynamoStore;
-use lock_client::*;
+use distributed_lock_client::dynamodb::DynamoStore;
+use distributed_lock_client::*;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

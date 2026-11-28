@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lock_client::*;
+use distributed_lock_client::*;
 
 fn cfg() -> Config {
     Config {

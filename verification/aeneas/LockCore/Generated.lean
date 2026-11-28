@@ -21,7 +21,7 @@ set_option maxRecDepth 2048
 namespace LockCore
 
 /-- [lock_core::Config]
-    Source: 'crates/lock-core/src/lib.rs', lines 29:0-38:1
+    Source: 'crates/lock-core/src/lib.rs', lines 39:0-48:1
     Visibility: public -/
 structure Config where
   lease : Std.U64
@@ -29,27 +29,27 @@ structure Config where
   poll : Std.U64
 
 /-- [lock_core::{impl core::clone::Clone for lock_core::Config}::clone]:
-    Source: 'crates/lock-core/src/lib.rs', lines 27:9-27:14
+    Source: 'crates/lock-core/src/lib.rs', lines 37:9-37:14
     Visibility: public -/
 def Config.Insts.CoreCloneClone.clone (self : Config) : Result Config := do
   ok self
 
 /-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Config}]
-    Source: 'crates/lock-core/src/lib.rs', lines 27:9-27:14 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 37:9-37:14 -/
 @[reducible]
 def Config.Insts.CoreCloneClone : core.clone.Clone Config := {
   clone := Config.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Config}]
-    Source: 'crates/lock-core/src/lib.rs', lines 27:16-27:20 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 37:16-37:20 -/
 @[reducible]
 def Config.Insts.CoreMarkerCopy : core.marker.Copy Config := {
   cloneInst := Config.Insts.CoreCloneClone
 }
 
 /-- [lock_core::Record]
-    Source: 'crates/lock-core/src/lib.rs', lines 43:0-49:1
+    Source: 'crates/lock-core/src/lib.rs', lines 53:0-59:1
     Visibility: public -/
 structure Record where
   owner : Std.U64
@@ -59,54 +59,54 @@ structure Record where
   writer : Std.U64
 
 /-- [lock_core::{impl core::clone::Clone for lock_core::Record}::clone]:
-    Source: 'crates/lock-core/src/lib.rs', lines 41:9-41:14
+    Source: 'crates/lock-core/src/lib.rs', lines 51:9-51:14
     Visibility: public -/
 def Record.Insts.CoreCloneClone.clone (self : Record) : Result Record := do
   ok self
 
 /-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Record}]
-    Source: 'crates/lock-core/src/lib.rs', lines 41:9-41:14 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 51:9-51:14 -/
 @[reducible]
 def Record.Insts.CoreCloneClone : core.clone.Clone Record := {
   clone := Record.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Record}]
-    Source: 'crates/lock-core/src/lib.rs', lines 41:16-41:20 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 51:16-51:20 -/
 @[reducible]
 def Record.Insts.CoreMarkerCopy : core.marker.Copy Record := {
   cloneInst := Record.Insts.CoreCloneClone
 }
 
 /-- [lock_core::Sent]
-    Source: 'crates/lock-core/src/lib.rs', lines 54:0-58:1
+    Source: 'crates/lock-core/src/lib.rs', lines 64:0-68:1
     Visibility: public -/
 structure Sent where
   nonce : Std.U64
   «at» : Std.U64
 
 /-- [lock_core::{impl core::clone::Clone for lock_core::Sent}::clone]:
-    Source: 'crates/lock-core/src/lib.rs', lines 52:9-52:14
+    Source: 'crates/lock-core/src/lib.rs', lines 62:9-62:14
     Visibility: public -/
 def Sent.Insts.CoreCloneClone.clone (self : Sent) : Result Sent := do
   ok self
 
 /-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Sent}]
-    Source: 'crates/lock-core/src/lib.rs', lines 52:9-52:14 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 62:9-62:14 -/
 @[reducible]
 def Sent.Insts.CoreCloneClone : core.clone.Clone Sent := {
   clone := Sent.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Sent}]
-    Source: 'crates/lock-core/src/lib.rs', lines 52:16-52:20 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 62:16-62:20 -/
 @[reducible]
 def Sent.Insts.CoreMarkerCopy : core.marker.Copy Sent := {
   cloneInst := Sent.Insts.CoreCloneClone
 }
 
 /-- [lock_core::Observation]
-    Source: 'crates/lock-core/src/lib.rs', lines 63:0-69:1
+    Source: 'crates/lock-core/src/lib.rs', lines 73:0-79:1
     Visibility: public -/
 structure Observation where
   version : Option Std.U64
@@ -114,28 +114,28 @@ structure Observation where
   «at» : Std.U64
 
 /-- [lock_core::{impl core::clone::Clone for lock_core::Observation}::clone]:
-    Source: 'crates/lock-core/src/lib.rs', lines 61:9-61:14
+    Source: 'crates/lock-core/src/lib.rs', lines 71:9-71:14
     Visibility: public -/
 def Observation.Insts.CoreCloneClone.clone
   (self : Observation) : Result Observation := do
   ok self
 
 /-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Observation}]
-    Source: 'crates/lock-core/src/lib.rs', lines 61:9-61:14 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 71:9-71:14 -/
 @[reducible]
 def Observation.Insts.CoreCloneClone : core.clone.Clone Observation := {
   clone := Observation.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Observation}]
-    Source: 'crates/lock-core/src/lib.rs', lines 61:16-61:20 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 71:16-71:20 -/
 @[reducible]
 def Observation.Insts.CoreMarkerCopy : core.marker.Copy Observation := {
   cloneInst := Observation.Insts.CoreCloneClone
 }
 
 /-- [lock_core::State]
-    Source: 'crates/lock-core/src/lib.rs', lines 73:0-136:1
+    Source: 'crates/lock-core/src/lib.rs', lines 83:0-146:1
     Visibility: public -/
 @[discriminant isize]
 inductive State where
@@ -164,27 +164,27 @@ inductive State where
 | Releasing : State
 
 /-- [lock_core::{impl core::clone::Clone for lock_core::State}::clone]:
-    Source: 'crates/lock-core/src/lib.rs', lines 71:9-71:14
+    Source: 'crates/lock-core/src/lib.rs', lines 81:9-81:14
     Visibility: public -/
 def State.Insts.CoreCloneClone.clone (self : State) : Result State := do
   ok self
 
 /-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::State}]
-    Source: 'crates/lock-core/src/lib.rs', lines 71:9-71:14 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 81:9-81:14 -/
 @[reducible]
 def State.Insts.CoreCloneClone : core.clone.Clone State := {
   clone := State.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::State}]
-    Source: 'crates/lock-core/src/lib.rs', lines 71:16-71:20 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 81:16-81:20 -/
 @[reducible]
 def State.Insts.CoreMarkerCopy : core.marker.Copy State := {
   cloneInst := State.Insts.CoreCloneClone
 }
 
 /-- [lock_core::Event]
-    Source: 'crates/lock-core/src/lib.rs', lines 140:0-161:1
+    Source: 'crates/lock-core/src/lib.rs', lines 150:0-171:1
     Visibility: public -/
 @[discriminant isize]
 inductive Event where
@@ -199,27 +199,27 @@ inductive Event where
 | Release : Event
 
 /-- [lock_core::{impl core::clone::Clone for lock_core::Event}::clone]:
-    Source: 'crates/lock-core/src/lib.rs', lines 138:9-138:14
+    Source: 'crates/lock-core/src/lib.rs', lines 148:9-148:14
     Visibility: public -/
 def Event.Insts.CoreCloneClone.clone (self : Event) : Result Event := do
   ok self
 
 /-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Event}]
-    Source: 'crates/lock-core/src/lib.rs', lines 138:9-138:14 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 148:9-148:14 -/
 @[reducible]
 def Event.Insts.CoreCloneClone : core.clone.Clone Event := {
   clone := Event.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Event}]
-    Source: 'crates/lock-core/src/lib.rs', lines 138:16-138:20 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 148:16-148:20 -/
 @[reducible]
 def Event.Insts.CoreMarkerCopy : core.marker.Copy Event := {
   cloneInst := Event.Insts.CoreCloneClone
 }
 
 /-- [lock_core::Command]
-    Source: 'crates/lock-core/src/lib.rs', lines 165:0-189:1
+    Source: 'crates/lock-core/src/lib.rs', lines 175:0-199:1
     Visibility: public -/
 @[discriminant isize]
 inductive Command where
@@ -235,27 +235,27 @@ inductive Command where
 | Expired : Command
 
 /-- [lock_core::{impl core::clone::Clone for lock_core::Command}::clone]:
-    Source: 'crates/lock-core/src/lib.rs', lines 163:9-163:14
+    Source: 'crates/lock-core/src/lib.rs', lines 173:9-173:14
     Visibility: public -/
 def Command.Insts.CoreCloneClone.clone (self : Command) : Result Command := do
   ok self
 
 /-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Command}]
-    Source: 'crates/lock-core/src/lib.rs', lines 163:9-163:14 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 173:9-173:14 -/
 @[reducible]
 def Command.Insts.CoreCloneClone : core.clone.Clone Command := {
   clone := Command.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Command}]
-    Source: 'crates/lock-core/src/lib.rs', lines 163:16-163:20 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 173:16-173:20 -/
 @[reducible]
 def Command.Insts.CoreMarkerCopy : core.marker.Copy Command := {
   cloneInst := Command.Insts.CoreCloneClone
 }
 
 /-- [lock_core::written_by]:
-    Source: 'crates/lock-core/src/lib.rs', lines 192:0-194:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 202:0-204:1 -/
 def written_by (me : Std.U64) (r : Record) (s : Sent) : Result Bool := do
   if r.owner = me
   then if r.released
@@ -264,7 +264,7 @@ def written_by (me : Std.U64) (r : Record) (s : Sent) : Result Bool := do
   else ok false
 
 /-- [lock_core::own_write]:
-    Source: 'crates/lock-core/src/lib.rs', lines 198:0-212:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 208:0-222:1 -/
 def own_write
   (me : Std.U64) (r : Record) (cur : Sent) (pending : Option Sent) :
   Result (Option Std.U64)
@@ -282,7 +282,7 @@ def own_write
       else ok none
 
 /-- [lock_core::landed]:
-    Source: 'crates/lock-core/src/lib.rs', lines 217:0-228:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 227:0-238:1 -/
 def landed
   (me : Std.U64) (r : Record) (pending : Option Sent) :
   Result (Option Std.U64)
@@ -295,7 +295,7 @@ def landed
               else ok none
 
 /-- [lock_core::same_version]:
-    Source: 'crates/lock-core/src/lib.rs', lines 232:0-238:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 242:0-248:1 -/
 def same_version (a : Option Std.U64) (b : Option Std.U64) : Result Bool := do
   match a with
   | none => match b with
@@ -306,7 +306,7 @@ def same_version (a : Option Std.U64) (b : Option Std.U64) : Result Bool := do
               | some y => ok (x = y)
 
 /-- [lock_core::observe]:
-    Source: 'crates/lock-core/src/lib.rs', lines 240:0-261:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 250:0-271:1 -/
 def observe
   (r : Option Record) (prev : Option Observation) (now : Std.U64) :
   Result Observation
@@ -324,7 +324,7 @@ def observe
     else ok { version, released, «at» := now }
 
 /-- [lock_core::next_version]:
-    Source: 'crates/lock-core/src/lib.rs', lines 264:0-275:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 274:0-285:1 -/
 def next_version (v : Option Std.U64) : Result (Option Std.U64) := do
   match v with
   | none => ok (some 1#u64)
@@ -335,7 +335,7 @@ def next_version (v : Option Std.U64) : Result (Option Std.U64) := do
     else ok none
 
 /-- [lock_core::may_write]:
-    Source: 'crates/lock-core/src/lib.rs', lines 279:0-281:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 289:0-291:1 -/
 def may_write
   (cfg : Config) (obs : Observation) (now : Std.U64) : Result Bool := do
   if obs.released
@@ -347,7 +347,7 @@ def may_write
     else ok false
 
 /-- [lock_core::wake_at]:
-    Source: 'crates/lock-core/src/lib.rs', lines 289:0-302:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 299:0-312:1 -/
 def wake_at
   (cfg : Config) (obs : Observation) (deadline : Std.U64) (now : Std.U64) :
   Result Std.U64
@@ -371,7 +371,7 @@ def wake_at
   else ok lease_end
 
 /-- [lock_core::decide]:
-    Source: 'crates/lock-core/src/lib.rs', lines 305:0-354:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 315:0-364:1 -/
 def decide
   (cfg : Config) (me : Std.U64) (deadline : Std.U64) (obs : Observation)
   (pending : Option Sent) (now : Std.U64) (nonce : Std.U64) :
@@ -401,19 +401,19 @@ def decide
       ok (State.Waiting deadline obs pending, Command.SleepUntil wake)
 
 /-- [lock_core::hold]:
-    Source: 'crates/lock-core/src/lib.rs', lines 356:0-366:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 366:0-376:1 -/
 def hold (r : Record) («at» : Std.U64) : Result (State × Command) := do
   ok (State.Holding r.fence r.version «at» none, Command.Acquired r.fence)
 
 /-- [lock_core::bump]:
-    Source: 'crates/lock-core/src/lib.rs', lines 370:0-376:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 380:0-386:1 -/
 def bump (v : Std.U64) : Result Std.U64 := do
   if v < core.num.U64.MAX
   then v + 1#u64
   else ok v
 
 /-- [lock_core::session_write]:
-    Source: 'crates/lock-core/src/lib.rs', lines 380:0-388:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 390:0-398:1 -/
 def session_write
   (me : Std.U64) (fence1 : Std.U64) (version : Std.U64) (released : Bool)
   (nonce : Std.U64) :
@@ -422,7 +422,7 @@ def session_write
   ok { owner := me, fence := fence1, version, released, writer := nonce }
 
 /-- [lock_core::release_held]:
-    Source: 'crates/lock-core/src/lib.rs', lines 392:0-419:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 402:0-429:1 -/
 def release_held
   (me : Std.U64) (fence1 : Std.U64) (version : Std.U64)
   (lease_start1 : Std.U64) (pending : Option Sent) (nonce : Std.U64) :
@@ -436,7 +436,7 @@ def release_held
   else ok (State.Holding fence1 version lease_start1 pending, Command.Nothing)
 
 /-- [lock_core::held]:
-    Source: 'crates/lock-core/src/lib.rs', lines 423:0-445:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 433:0-455:1 -/
 def held
   (me : Std.U64) (fence1 : Std.U64) (version : Std.U64)
   (lease_start1 : Std.U64) (pending : Option Sent) (release : Bool)
@@ -448,14 +448,14 @@ def held
   else ok (State.Holding fence1 version lease_start1 pending, Command.Nothing)
 
 /-- [lock_core::abandon]:
-    Source: 'crates/lock-core/src/lib.rs', lines 449:0-455:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 459:0-465:1 -/
 def abandon (release : Bool) : Result (State × Command) := do
   if release
   then ok (State.Idle, Command.NotReleased)
   else ok (State.Idle, Command.Expired)
 
 /-- [lock_core::lease_start]:
-    Source: 'crates/lock-core/src/lib.rs', lines 845:0-852:1
+    Source: 'crates/lock-core/src/lib.rs', lines 855:0-862:1
     Visibility: public -/
 def lease_start (s : State) : Result (Option Std.U64) := do
   match s with
@@ -470,7 +470,7 @@ def lease_start (s : State) : Result (Option Std.U64) := do
   | State.Releasing => ok none
 
 /-- [lock_core::is_valid]:
-    Source: 'crates/lock-core/src/lib.rs', lines 837:0-842:1
+    Source: 'crates/lock-core/src/lib.rs', lines 847:0-852:1
     Visibility: public -/
 def is_valid (cfg : Config) (s : State) (now : Std.U64) : Result Bool := do
   let o ← lease_start s
@@ -483,7 +483,7 @@ def is_valid (cfg : Config) (s : State) (now : Std.U64) : Result Bool := do
     else ok false
 
 /-- [lock_core::step_holder]:
-    Source: 'crates/lock-core/src/lib.rs', lines 458:0-644:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 468:0-654:1 -/
 def step_holder
   (cfg : Config) (me : Std.U64) (s : State) (ev : Event) (now : Std.U64)
   (nonce : Std.U64) :
@@ -606,7 +606,7 @@ def step_holder
     | Event.Release => ok (State.Releasing, Command.Nothing)
 
 /-- [lock_core::read]:
-    Source: 'crates/lock-core/src/lib.rs', lines 647:0-665:1 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 657:0-675:1 -/
 def read
   (deadline : Std.U64) (prev : Option Observation) (pending : Option Sent)
   (now : Std.U64) :
@@ -617,7 +617,7 @@ def read
   else ok (State.Reading deadline prev pending, Command.Read)
 
 /-- [lock_core::step]:
-    Source: 'crates/lock-core/src/lib.rs', lines 669:0-800:1
+    Source: 'crates/lock-core/src/lib.rs', lines 679:0-810:1
     Visibility: public -/
 def step
   (cfg : Config) (me : Std.U64) (s : State) (ev : Event) (now : Std.U64)
@@ -733,7 +733,7 @@ def step
   | State.Releasing => step_holder cfg me State.Releasing ev now nonce
 
 /-- [lock_core::hold_window]:
-    Source: 'crates/lock-core/src/lib.rs', lines 816:0-834:1
+    Source: 'crates/lock-core/src/lib.rs', lines 826:0-844:1
     Visibility: public -/
 def hold_window
   (lease : Std.U64) (pause : Std.U64) (ppm : Std.U32) :
@@ -772,7 +772,7 @@ def hold_window
                ok (some i11)
 
 /-- [lock_core::fence]:
-    Source: 'crates/lock-core/src/lib.rs', lines 858:0-865:1
+    Source: 'crates/lock-core/src/lib.rs', lines 868:0-875:1
     Visibility: public -/
 def fence (s : State) : Result (Option Std.U64) := do
   match s with

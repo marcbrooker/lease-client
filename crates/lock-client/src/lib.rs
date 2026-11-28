@@ -1,14 +1,23 @@
 //! A lease-based distributed lock client for Amazon DynamoDB and Aurora
-//! DSQL.
+//! DSQL, with fencing tokens.
 //!
-//! All protocol decisions are made by the sans-IO state machine in
-//! [`lock_core`], whose Lean model (extracted by Aeneas) is proved to refine
-//! the Veil protocol model. This crate drives it: see `docs/` for what is
-//! proved, what is model-checked, and what is only tested.
+//! All protocol decisions are made by a sans-IO state machine (the
+//! `distributed-lock-core` crate, an implementation detail of this one),
+//! whose Lean model (extracted by Aeneas) is proved to refine a Veil protocol
+//! model. This crate drives it: it reads the clock, applies timeouts, sends
+//! requests and turns their results into events. The
+//! [README](https://github.com/marcbrooker/lease-client#readme) says what is
+//! proved, what is model-checked and what is only tested; the
+//! [spec](https://github.com/marcbrooker/lease-client/blob/main/docs/spec.md)
+//! gives the properties and the assumptions they rest on.
+//!
+//! The backends are behind features: `dynamodb` ([`dynamodb::DynamoStore`])
+//! and `dsql` ([`dsql::DsqlStore`]). [`MemStore`] is an in-memory store for
+//! tests.
 //!
 //! ```no_run
-//! # async fn example() -> Result<(), lock_client::Error> {
-//! use lock_client::{Config, LockClient, MemStore};
+//! # async fn example() -> Result<(), distributed_lock_client::Error> {
+//! use distributed_lock_client::{Config, LockClient, MemStore};
 //! use std::time::Duration;
 //!
 //! let client = LockClient::new(MemStore::new(), Config::default())?;
@@ -31,7 +40,7 @@ pub mod dsql;
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
 
-#[cfg(feature = "sim-hooks")]
+#[cfg(distributed_lock_test_hooks)]
 pub use client::Validity;
 pub use client::{random_id, Config, Error, FenceGuard, Lease, LeaseStatus, LockClient};
 pub use lock_core::Record;

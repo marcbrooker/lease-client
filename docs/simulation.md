@@ -91,7 +91,7 @@ configuration.
   the last one applied. The store applies it only if the lock record names
   that session.
 - **P1, by validity interval.** Every lease reports each state change
-  through a `sim-hooks` observer, with the real (simulated) time until which
+  through a test-hook observer, with the real (simulated) time until which
   its `is_valid` is true. The oracle turns those reports into intervals per
   session. Each interval counts until its actions can no longer take effect:
   its end plus the pause bound δ (A3), or the moment the client releases if
@@ -103,7 +103,7 @@ configuration.
   a newer session has acted. This is the oracle that sees a broken A3: a
   pause between check and act does not change any validity interval.
 - **Transition coverage (non-vacuity).** Every step of the core is reported
-  through a `sim-hooks` observer and counted by transition
+  through a test-hook observer and counted by transition
   (`State + Event -> State / Command`). A campaign of 100 seeds or more must
   exercise 15 listed transitions (`REQUIRED` in `tests/sim.rs`): the
   resolution of an `Unknown` write by a read or a late poll, a heartbeat
@@ -146,7 +146,7 @@ complete reports.
 Two things used to make runs differ between processes, though not within
 one. The clients drew nonces from the thread RNG; they now come from the
 run's seed (`LockClient::with_nonce_seed`, behind the simulation-only
-`sim-hooks` feature), with a fresh seed for each client restart so a
+test hooks, `cfg(distributed_lock_test_hooks)`), with a fresh seed for each client restart so a
 restarted client never reuses its old nonces. And tokio's `select!` picks
 among ready branches at random from a per-process seed; the holder task's
 two `select!`s are now `biased`. Before these changes the replay test
@@ -428,4 +428,4 @@ reach it.
   monitored runs give every client a clock at the true rate (below). The
   runs with clock rate error are checked by the oracles only.
 - **Clock rate error is applied in the driver** (`with_clock_rate_error`,
-  hidden from the docs). turmoil gives every host the same clock.
+  a test hook absent from published builds). turmoil gives every host the same clock.

@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! LOCK_CLIENT_DDB_TABLE=my-locks LOCK_CLIENT_DDB_RESOURCE_TABLE=my-data AWS_REGION=us-west-2 \
-//!   cargo test -p lock-client --features dynamodb --test dynamodb -- --ignored
+//!   cargo test -p distributed-lock-client --features dynamodb --test dynamodb -- --ignored
 //! ```
 //!
 //! Both tables need a string partition key named `key`. The lock table holds
@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
-use lock_client::dynamodb::DynamoStore;
-use lock_client::*;
+use distributed_lock_client::dynamodb::DynamoStore;
+use distributed_lock_client::*;
 
 fn cfg() -> Config {
     Config {

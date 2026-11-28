@@ -1,7 +1,17 @@
-//! Sans-IO decision core for acquiring one lock.
+//! Sans-IO decision core of the `distributed-lock-client` crate.
 //!
-//! See `docs/spec.md` (section 3) for the protocol and `docs/refinement.md`
-//! for the proof that this code refines the Veil protocol model.
+//! **An implementation detail.** This crate is published only because
+//! `distributed-lock-client` depends on it; it makes no stability promise of
+//! its own, and is released in lockstep with that crate, which pins it
+//! exactly. Depend on `distributed-lock-client` instead.
+//!
+//! See the [spec](https://github.com/marcbrooker/lease-client/blob/main/docs/spec.md)
+//! (section 3) for the protocol, and
+//! [`docs/refinement.md`](https://github.com/marcbrooker/lease-client/blob/main/docs/refinement.md)
+//! for the proof that this code refines the Veil protocol model. Charon and
+//! Aeneas translate this crate, unchanged, into the Lean the proofs are
+//! about.
+//!
 //! It covers the whole client life cycle for one lock: acquisition (reading
 //! the record, waiting out a live holder, the conditional write, resolving
 //! `Conflict` and `Unknown` outcomes), heartbeats that renew the lease, and

@@ -1,4 +1,4 @@
-# lock_client
+# distributed-lock-client
 
 A lease-based distributed lock client in Rust for Amazon DynamoDB and Aurora
 DSQL, in the style of
@@ -10,10 +10,13 @@ let store = Arc::new(DynamoStore::from_env("locks").await);
 let client = LockClient::new(store.clone(), Config::default())?;
 if let Some(lease) = client.acquire("job-42", Duration::from_secs(30)).await? {
     // Clock-free exclusion for data in the same store: a fenced write.
-    match store.fenced(&lease.guard().unwrap(), writes).await {
-        FencedOutcome::Applied => { /* done */ }
-        FencedOutcome::Rejected => { /* lost the lock: stop */ }
-        _ => { /* see "Fenced writes" below */ }
+    // `guard()` is `None` once the session has ended.
+    if let Some(guard) = lease.guard() {
+        match store.fenced(&guard, writes).await {
+            FencedOutcome::Applied => { /* done */ }
+            FencedOutcome::Rejected => { /* lost the lock: stop */ }
+            _ => { /* Retry, Unknown, Fatal: see "Relying on the lock" */ }
+        }
     }
     // Timing-based exclusion: check before acting, act within max_pause.
     if lease.is_valid() { /* ... */ }
@@ -21,21 +24,27 @@ if let Some(lease) = client.acquire("job-42", Duration::from_secs(30)).await? {
 }
 ```
 
-It is an experiment, not a supported library. Read the sections below before
-relying on any guarantee.
-
 ## Using it
 
 Normal use needs only a Rust toolchain (1.95 or later). None of the
 verification tooling is involved: the proofs are about the code as checked
 in, and `cargo build` does not rerun them.
 
-**Dependency.** The crates are not published. Use a path or git dependency,
-and enable the backend you need:
+**Dependency.** Add the crate and enable the backend you need:
 
 ```toml
-lock-client = { path = "../lease-client/crates/lock-client", features = ["dynamodb"] }  # or "dsql"
+distributed-lock-client = { version = "0.1", features = ["dynamodb"] }  # or "dsql"
 ```
+
+and use it as `distributed_lock_client`. It depends on
+`distributed-lock-core`, the verified state machine, pinned to the exact
+same version. That crate is an implementation detail with no stability
+promise of its own; do not depend on it directly.
+
+The repository's crates live in `crates/`: `lock-core` (package
+`distributed-lock-core`), `lock-client` (package `distributed-lock-client`)
+and `lock-sim`, the simulation, which is not published. The rest of this
+README calls them by their directory names.
 
 **DynamoDB.** Create a single-region table for locks only, with a string
 partition key named `key` (or call `DynamoStore::with_key_attribute`). Keep
@@ -349,15 +358,19 @@ delete nothing:
 
 ```sh
 LOCK_CLIENT_DDB_TABLE=<lock-table> LOCK_CLIENT_DDB_RESOURCE_TABLE=<data-table> \
-  cargo test -p lock-client --features dynamodb --test dynamodb -- --ignored
+  cargo test -p distributed-lock-client --features dynamodb --test dynamodb -- --ignored
 LOCK_CLIENT_DSQL_ENDPOINT=<id>.dsql.<region>.on.aws LOCK_CLIENT_DSQL_IAM_ARN=<iam-role-arn> \
-  cargo test -p lock-client --features dsql-test-hooks --test dsql -- --ignored --test-threads 1
+  cargo test -p distributed-lock-client --features dsql --test dsql -- --ignored --test-threads 1
 ```
 
-The DSQL race tests pause a fenced transaction mid-flight, which needs the
-test-only `dsql-test-hooks` feature. It is not part of the API; production
-builds enable `dsql` alone, where `DsqlStore::fenced` can only write the lock
-row.
+The DSQL race tests pause a fenced transaction mid-flight, and the
+simulation needs seeded nonces, observers and a skewed clock. These test
+hooks are behind `cfg(distributed_lock_test_hooks)`, not a Cargo feature, so
+no crate in a dependency graph can turn them on. The repository's
+`.cargo/config.toml` sets the cfg for its own builds; a build of the
+published crate never has it, and there `DsqlStore::fenced` can only write
+the lock row. A `RUSTFLAGS` environment variable replaces that file's flags,
+so add `--cfg distributed_lock_test_hooks` to it if you set one.
 
 ### Model checking at other sizes
 

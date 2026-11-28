@@ -1,10 +1,21 @@
 [package]
-name = "lock-core"
+name = "distributed-lock-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Sans-IO decision core of the lock client (Aeneas spike)"
+repository.workspace = true
+homepage.workspace = true
+description = "Sans-IO decision core of distributed-lock-client. An implementation detail of that crate, with no stability promise of its own: depend on distributed-lock-client instead."
+readme = "README.md"
+keywords = ["lock", "lease", "sans-io", "formal-verification"]
+categories = ["concurrency", "no-std"]
+
+# The library keeps the name `lock_core`. Charon and Aeneas name the extracted
+# Lean model after it (`[lock_core]`, namespace `LockCore`), and the proofs in
+# verification/ are written against those names.
+[lib]
+name = "lock_core"
 
 [dependencies]
 

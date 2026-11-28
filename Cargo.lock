@@ -797,6 +797,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "distributed-lock-client"
+version = "0.1.0"
+dependencies = [
+ "aws-config",
+ "aws-sdk-dsql",
+ "aws-sdk-dynamodb",
+ "distributed-lock-core",
+ "proptest",
+ "rand 0.9.5",
+ "rustix",
+ "rustls 0.23.46",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "webpki-roots",
+]
+
+[[package]]
+name = "distributed-lock-core"
+version = "0.1.0"
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1371,34 +1394,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
-name = "lock-client"
-version = "0.1.0"
-dependencies = [
- "aws-config",
- "aws-sdk-dsql",
- "aws-sdk-dynamodb",
- "lock-core",
- "proptest",
- "rand 0.9.5",
- "rustix",
- "rustls 0.23.46",
- "serde_json",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
- "webpki-roots",
-]
-
-[[package]]
-name = "lock-core"
-version = "0.1.0"
-
-[[package]]
 name = "lock-sim"
 version = "0.1.0"
 dependencies = [
- "lock-client",
- "lock-core",
+ "distributed-lock-client",
+ "distributed-lock-core",
  "rand 0.9.5",
  "tokio",
  "turmoil",

@@ -63,7 +63,7 @@ pub struct Config {
     /// client's retry budget is spent every retry waits the full heartbeat
     /// period; each delay is jittered between half and all of its value. So
     /// a client facing a failing store reads about as often as it polls a
-    /// healthy one (README, "Retries and load").
+    /// healthy one ([README, "Retries and load"](https://github.com/marcbrooker/lease-client#retries-and-load)).
     pub retry_backoff: Duration,
 }
 
@@ -352,11 +352,11 @@ impl Clock {
     }
 }
 
-/// A lease's validity, as an observer installed with the `sim-hooks`
-/// feature sees it: whenever the lease's state changes, the real time at
+/// A lease's validity, as an observer installed with the test hooks
+/// (`cfg(distributed_lock_test_hooks)`) sees it: whenever the lease's state changes, the real time at
 /// which `Lease::is_valid` stops being true (`None`: it is not valid now).
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "sim-hooks"), allow(dead_code))]
+#[cfg_attr(not(distributed_lock_test_hooks), allow(dead_code))]
 pub struct Validity {
     pub owner: u64,
     pub fence: u64,
@@ -367,8 +367,8 @@ pub struct Validity {
 
 type Observer = Arc<dyn Fn(Validity) + Send + Sync>;
 
-/// One step of the core, as a step observer installed with the `sim-hooks`
-/// feature sees it: the state before, the event, the local time the core was
+/// One step of the core, as a step observer installed with the test hooks
+/// (`cfg(distributed_lock_test_hooks)`) sees it: the state before, the event, the local time the core was
 /// given, the state after and the command.
 pub type StepObserver = Arc<dyn Fn(State, Event, u64, State, Command) + Send + Sync>;
 
@@ -381,7 +381,8 @@ struct Driver<S> {
     observer: Option<Observer>,
     steps: Option<StepObserver>,
     /// Where nonces come from: `None` is the thread RNG; a seeded RNG only
-    /// with the `sim-hooks` feature, so a simulation replays exactly.
+    /// with the test hooks (`cfg(distributed_lock_test_hooks)`), so a
+    /// simulation replays exactly.
     nonces: Option<Arc<Mutex<rand::rngs::StdRng>>>,
     /// Shared by every session of one `LockClient`.
     retries: Arc<Mutex<RetryBudget>>,
@@ -708,7 +709,7 @@ impl<S: Store> LockClient<S> {
 
     /// Makes this client's clock run fast (positive) or slow (negative) by
     /// `ppm` parts per million. For simulation tests of assumption A1 only.
-    #[doc(hidden)]
+    #[cfg(distributed_lock_test_hooks)]
     pub fn with_clock_rate_error(mut self, ppm: i64) -> Self {
         assert!(ppm.abs() < 1_000_000);
         self.driver.clock.rate_ppm = ppm;
@@ -718,7 +719,7 @@ impl<S: Store> LockClient<S> {
     /// Calls `f` whenever a lease of this client changes state, with the
     /// real time until which it is valid. For a simulation's mutual-exclusion
     /// oracle only.
-    #[cfg(feature = "sim-hooks")]
+    #[cfg(distributed_lock_test_hooks)]
     pub fn with_validity_observer(mut self, f: impl Fn(Validity) + Send + Sync + 'static) -> Self {
         self.driver.observer = Some(Arc::new(f));
         self
@@ -726,7 +727,7 @@ impl<S: Store> LockClient<S> {
 
     /// Calls `f` on every step of the core, for a simulation's transition
     /// coverage and its model monitor only.
-    #[cfg(feature = "sim-hooks")]
+    #[cfg(distributed_lock_test_hooks)]
     pub fn with_step_observer(
         mut self,
         f: impl Fn(State, Event, u64, State, Command) + Send + Sync + 'static,
@@ -739,7 +740,7 @@ impl<S: Store> LockClient<S> {
     /// RNG, so a simulation run replays exactly. For simulation only: every
     /// client of a lock needs a different seed, or their nonces collide and
     /// one client can take another's write for its own (spec 3.4).
-    #[cfg(feature = "sim-hooks")]
+    #[cfg(distributed_lock_test_hooks)]
     pub fn with_nonce_seed(mut self, seed: u64) -> Self {
         use rand::SeedableRng;
         self.driver.nonces = Some(Arc::new(Mutex::new(rand::rngs::StdRng::seed_from_u64(

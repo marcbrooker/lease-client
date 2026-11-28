@@ -5,11 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Deterministic network simulation tests for lock-client, using turmoil"
+description = "Deterministic network simulation tests for distributed-lock-client, using turmoil"
 
+# The client's simulation hooks need `cfg(distributed_lock_test_hooks)`, which
+# the repository's .cargo/config.toml sets. The dependencies keep their short
+# names, so this crate's code refers to `lock_client` and `lock_core`.
 [dependencies]
-lock-client = { path = "../lock-client", features = ["sim-hooks"] }
-lock-core = { path = "../lock-core" }
+lock-client = { package = "distributed-lock-client", path = "../lock-client" }
+lock-core = { package = "distributed-lock-core", path = "../lock-core" }
 turmoil = "0.7.2"
 tokio = { version = "1.54", features = ["full"] }
 rand = { version = "0.9", features = ["small_rng"] }

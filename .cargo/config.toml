@@ -1,0 +1,7 @@
+# Turns on distributed-lock-client's test and simulation hooks for builds of
+# this repository: crates/lock-sim and the DSQL race tests need them. A
+# crate that depends on the published package never reads this file, so the
+# hooks are never part of its API. Setting RUSTFLAGS in the environment
+# replaces these flags; add `--cfg distributed_lock_test_hooks` to it then.
+[build]
+rustflags = ["--cfg", "distributed_lock_test_hooks"]
