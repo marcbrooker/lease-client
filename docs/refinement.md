@@ -179,7 +179,14 @@ outside the core.
   the model's response slot holds the record the core receives, with absent
   records as version 0, released. This is the adapter's obligation (the
   DynamoDB and DSQL adapters, P10 encoding). Records the protocol writes have
-  version at least 1.
+  version at least 1. A conflict also needs the model's write to have
+  failed its condition. The DSQL adapter decides between `Conflict` and
+  `Unknown`, after a write that did not apply, with
+  `lock_core::condition_holds`, which is proved to be false exactly when the
+  re-read record is not at the expected version (`condition_holds_spec`).
+  DynamoDB reports `Conflict` only for a failed condition, as the service
+  itself decides. Reading the record and classifying the error are tested,
+  not proved.
 - **Clock.** The core's `now` equals the model's real time. The hold window
   is proved to satisfy spec 3.2's inequality, millisecond rounding included
   (`hold_window_spec`), and to be below the lease (`holdSafe_lt_lease`), the

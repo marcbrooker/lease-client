@@ -455,7 +455,7 @@ def abandon (release : Bool) : Result (State × Command) := do
   else ok (State.Idle, Command.Expired)
 
 /-- [lock_core::lease_start]:
-    Source: 'crates/lock-core/src/lib.rs', lines 874:0-881:1
+    Source: 'crates/lock-core/src/lib.rs', lines 888:0-895:1
     Visibility: public -/
 def lease_start (s : State) : Result (Option Std.U64) := do
   match s with
@@ -470,7 +470,7 @@ def lease_start (s : State) : Result (Option Std.U64) := do
   | State.Releasing => ok none
 
 /-- [lock_core::is_valid]:
-    Source: 'crates/lock-core/src/lib.rs', lines 866:0-871:1
+    Source: 'crates/lock-core/src/lib.rs', lines 880:0-885:1
     Visibility: public -/
 def is_valid (cfg : Config) (s : State) (now : Std.U64) : Result Bool := do
   let o ← lease_start s
@@ -786,8 +786,22 @@ def config
     then ok (some { lease, hold := hold1, poll := 1#u64 })
     else ok (some { lease, hold := hold1, poll := heartbeat })
 
+/-- [lock_core::condition_holds]:
+    Source: 'crates/lock-core/src/lib.rs', lines 871:0-877:1
+    Visibility: public -/
+def condition_holds
+  (expect : Option Std.U64) (current : Option Record) : Result Bool := do
+  match expect with
+  | none => match current with
+            | none => ok true
+            | some _ => ok false
+  | some v =>
+    match current with
+    | none => ok false
+    | some r => ok (r.version = v)
+
 /-- [lock_core::fence]:
-    Source: 'crates/lock-core/src/lib.rs', lines 887:0-894:1
+    Source: 'crates/lock-core/src/lib.rs', lines 901:0-908:1
     Visibility: public -/
 def fence (s : State) : Result (Option Std.U64) := do
   match s with

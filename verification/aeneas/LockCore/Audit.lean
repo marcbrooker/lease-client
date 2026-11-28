@@ -14,5 +14,6 @@ import LockCore.Proofs
 #print axioms LockCore.config_spec
 #print axioms LockCore.decide_spec
 #print axioms LockCore.is_valid_spec
+#print axioms LockCore.condition_holds_spec
 #print axioms LockCore.observe_spec
 #print axioms LockCore.own_write_spec

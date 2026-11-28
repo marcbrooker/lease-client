@@ -862,6 +862,20 @@ pub fn config(lease: Millis, pause: Millis, ppm: u32, heartbeat: Millis) -> Opti
     }
 }
 
+/// Whether a conditional write that expected version `expect` (`None`: no
+/// record) would apply to `current`, the record read after it (`None`:
+/// absent). A store adapter whose write certainly did not apply may report
+/// `Conflict` only when this is false: `Conflict` promises the condition
+/// failed, which the core relies on. Proved in Lean
+/// (`condition_holds_spec`).
+pub fn condition_holds(expect: Option<u64>, current: Option<Record>) -> bool {
+    match (expect, current) {
+        (None, None) => true,
+        (Some(v), Some(r)) => r.version == v,
+        _ => false,
+    }
+}
+
 /// True while the holder may act on its lease (spec 3.2).
 pub fn is_valid(cfg: Config, s: State, now: Millis) -> bool {
     match lease_start(s) {

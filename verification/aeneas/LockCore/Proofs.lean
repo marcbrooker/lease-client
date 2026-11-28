@@ -554,6 +554,16 @@ theorem is_valid_spec (cfg : Config) (s : State) (now : Std.U64) :
   cases s <;> simp [State.leaseStart?] <;>
     (split <;> [progress as ⟨i, hi⟩; skip]) <;> simp_all
 
+/-- A store adapter reports a write that did not apply as `Conflict` only
+when `condition_holds` is false: exactly when the record read afterwards is
+not at the expected version (absent for `none`). That is what the
+refinement's event hypothesis `E` needs of a `CasConflict`: the model's
+write failed its condition. -/
+theorem condition_holds_spec (expect : Option Std.U64) (current : Option Record) :
+    condition_holds expect current ⦃ b => b = true ↔ expect = current.map (·.version) ⦄ := by
+  unfold condition_holds
+  cases expect <;> cases current <;> simp [eq_comm]
+
 /-! ### The holder: heartbeat and release -/
 
 @[progress]

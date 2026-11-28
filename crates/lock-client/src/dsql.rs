@@ -172,12 +172,7 @@ fn describe(e: &tokio_postgres::Error) -> String {
 /// It is reported as `Unknown` instead, which is always safe: the core reads
 /// the record and keeps the lease.
 fn not_applied(expect: Option<u64>, cur: Option<StoredRecord>, why: String) -> CasOutcome {
-    let condition_holds = match (expect, &cur) {
-        (None, None) => true,
-        (Some(v), Some(r)) => r.record.version == v,
-        _ => false,
-    };
-    if condition_holds {
+    if lock_core::condition_holds(expect, cur.as_ref().map(|c| c.record)) {
         CasOutcome::Unknown(format!("not applied, though the condition holds: {why}"))
     } else {
         CasOutcome::Conflict(cur)

@@ -532,6 +532,13 @@ Separately:
   `Duration`s to whole milliseconds.
 - **Lease validity.** `is_valid` is true only within `hold` of the lease
   start.
+- **A conflict means the condition failed** (`condition_holds_spec`). After
+  a DSQL write that did not apply, the adapter reports `Conflict` only if
+  `lock_core::condition_holds` is false, which is exactly when the re-read
+  record is not at the expected version. Otherwise it reports `Unknown`.
+  This is the part of the refinement's event hypothesis `E` that the
+  adapter decides; reading the record and classifying the error are
+  tested.
 - **The hold window** (`hold_window_spec`). `lock_core::hold_window`, which
   `Config::hold` uses, never overflows and returns exactly the largest whole
   number of milliseconds `H` with `(H + 1)/(1 - ρ) + δ <= (L - 1)/(1 + ρ)`:
