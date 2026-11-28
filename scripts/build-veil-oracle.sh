@@ -27,6 +27,7 @@ if [[ ! -f "$WS/lakefile.lean" ]]; then
 fi
 
 model="$WS/Models/LockClient/MonitorModel.lean"
+mkdir -p "${model:h}"
 tmp=$(mktemp)
 n=$(grep -n '^#gen_spec' "$PROTO" | cut -d: -f1)
 {

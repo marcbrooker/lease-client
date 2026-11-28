@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the Veil model's inductive invariants, at every size.
 
-Default: P2 and P3. It builds Models/LockClient/Spec.lean, which
+Default: P2, P3 and P4. It builds Models/LockClient/Spec.lean, which
 scripts/veil_spec.py derives from verification/veil/LockClient/Protocol.lean
 (see there for exactly what changes), in the Veil workspace. That is the
 module the refinement proof imports, so scripts/check-refinement.sh proves

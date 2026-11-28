@@ -156,6 +156,12 @@ resources in the same store, independent of clocks.
 A `cas` that sets `released` or bumps `version` without changing `fence`
 succeeds only when issued by the session that owns the record.
 
+The model states it as `owner_only`: a heartbeat or release write, in
+flight or delayed, that the store would apply (the store is at the version
+it expects) is by the client the store names, at the store's fence. Proved
+at every size with kernel-checked proofs, and along every run of the Rust
+core (`run_owner_only`). Like P2 and P3, it needs no timing assumption.
+
 ### P5. No spurious loss — V, T
 
 If a client concludes it has lost (or failed to acquire) a lock because of a
@@ -443,11 +449,10 @@ The proofs do not cover, and the system trusts:
 
 1. **Veil protocol model** (`verification/veil/LockClient/Protocol.lean`).
    Clients, the store, delayed and duplicated requests, late fenced writes,
-   crashes, real time. P1, P2, P3 and P5 are model-checked on a small
-   instance; P4 holds by construction, and P6 and P7 appear as design
-   flags. Design flags reintroduce known
+   crashes, real time. P1 to P5 are model-checked on a small instance,
+   and P6 and P7 appear as design flags. Design flags reintroduce known
    bad choices, and each flag must produce a counterexample; that shows the
-   model is sensitive enough to catch them. P2 and P3 are also proved for
+   model is sensitive enough to catch them. P2, P3 and P4 are also proved for
    every size with an inductive invariant (`scripts/veil_spec.py`, proofs
    reconstructed for the Lean kernel), and P1 by a larger one whose
    verification conditions cvc5 checks without Lean proofs; P5 is

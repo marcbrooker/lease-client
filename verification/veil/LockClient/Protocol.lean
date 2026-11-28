@@ -720,6 +720,13 @@ safety [fence_monotonic] ¬ fenceDecreased
 -- P3: fenced writes commit in non-decreasing fence order.
 safety [fenced_ordered] ¬ resBad
 
+-- P4: only the owner renews or releases. A heartbeat or release write
+-- applies exactly when the store is at the version it expects, and then the
+-- store names the write's session: its client, at its fence.
+safety [owner_only]
+  (rq C = inflight ∧ rqKind C ≠ acq ∧ sVer = rqExpect C → sOwner = C ∧ sFence = rqFence C) ∧
+  (zb C ∧ zbKind C ≠ acq ∧ sVer = zbExpect C → sOwner = C ∧ sFence = zbFence C)
+
 -- P5: no client concludes it lost a lock held by a write it can know is its
 -- own (docs/spec.md P5: a write it still tracks, or, while holding, a record
 -- naming its session).

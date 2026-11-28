@@ -1,11 +1,12 @@
 /-
-P2 and P3 along every run of the Rust core.
+P2, P3 and P4 along every run of the Rust core.
 
 `Models.LockClient.Spec` (derived from the Veil model by
 scripts/veil_spec.py) declares an inductive invariant for the fencing
 properties: P2 (`fence_monotonic`, the store's fence never goes down) and P3
-(`fenced_ordered`, fenced writes commit in fence order), plus the clauses
-that make them inductive. Veil proves each verification condition with cvc5
+(`fenced_ordered`, fenced writes commit in fence order), P4 (`owner_only`,
+a heartbeat or release write the store would apply is by the client the
+store names), plus the clauses that make them inductive. Veil proves each verification condition with cvc5
 and reconstructs the proof for the Lean kernel, then adds it as a theorem
 named `<action>_<clause>` (and `initializer_<clause>` for the initial
 states).
@@ -15,7 +16,7 @@ assembled into a statement about the transition system Veil assembles
 (`Sys`, the one `run_reachable` speaks of): under the model's one
 assumption, the invariant holds in every reachable state
 (`reachable_inv`). With `run_reachable`, every model state on a run of the
-Rust core satisfies P2 and P3 (`run_fencing`).
+Rust core satisfies P2 and P3 (`run_fencing`) and P4 (`run_owner_only`).
 -/
 import LockRefinement.Runs
 
@@ -68,7 +69,7 @@ theorems are generic in those instances; using the classical ones from here
 on makes every term below match `Sys` syntactically. -/
 attribute [local instance 10000] Classical.propDecidable
 
-/-- The conjunction of the model's invariant clauses with P2 and P3. -/
+/-- The conjunction of the model's invariant clauses with P2, P3 and P4. -/
 abbrev Inv (th : VT) (s : VS) : Prop :=
   LockProtocol.Invariants VT VS Client ph_IndT slot_IndT wk_IndT Fam th s
 
@@ -146,5 +147,20 @@ theorem run_fencing {th : VT} {cfg : LockCore.Config} {c : Client} {rs : LockCor
     (hrow : th.fencedLocksRow = true) (h : Run th cfg c rs s) :
     s.fenceDecreased = false ∧ s.resBad = false :=
   reachable_fencing (run_reachable (sys_assumptions_iff.mpr hrow) h)
+
+/-- **P4 in every reachable state**: a heartbeat or release write, in flight
+or delayed, that the store would apply (the store is at the version it
+expects) is by the client the store names, at the store's fence. -/
+theorem reachable_owner_only {th : VT} {s : VS} (h : Sys.reachable th s) :
+    LockProtocol.owner_only th s := by
+  obtain ⟨-, -, h4, -⟩ := reachable_inv h
+  exact h4
+
+/-- **P4 along every run of the Rust core**, under the same hypothesis as
+`run_fencing`. -/
+theorem run_owner_only {th : VT} {cfg : LockCore.Config} {c : Client} {rs : LockCore.State}
+    {s : VS} (hrow : th.fencedLocksRow = true) (h : Run th cfg c rs s) :
+    LockProtocol.owner_only th s :=
+  reachable_owner_only (run_reachable (sys_assumptions_iff.mpr hrow) h)
 
 end LockRefinement

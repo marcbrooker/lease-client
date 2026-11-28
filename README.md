@@ -583,14 +583,18 @@ mutations makes a proof fail:
 (fenced writes commit in fence order) hold in every reachable state of the
 Veil model, for any number of clients and with no bound on time, versions
 or nonces (`reachable_fencing`). With the run theorem, they hold in every
-model state along every run of the Rust core (`run_fencing`).
+model state along every run of the Rust core (`run_fencing`). So does P4
+(`reachable_owner_only`, `run_owner_only`): a heartbeat or release write
+that the store would apply, in flight or delayed, is by the client the
+store names, at the store's fence.
 
 The module the refinement imports is the model itself, up to `#gen_spec`,
-with an inductive invariant added: 16 clauses that, with P2 and P3, hold
-initially and are preserved by each of the 23 actions. The central clause
-says that every request, response and view carrying a version and a fence
-is consistent with the store: while the store is still at that version, its
-fence is that fence. Veil proves each verification condition with cvc5 and
+with an inductive invariant added: 22 clauses that, with P2, P3 and P4,
+hold initially and are preserved by each of the 23 actions. The central
+clauses say that every request, response and view carrying a version and a
+fence is consistent with the store: while the store is still at that
+version, its fence is that fence, and it names the client that holds the
+view. Veil proves each verification condition with cvc5 and
 reconstructs the proof as a Lean term (`veil.smt.trust false`), so the
 kernel checks it like the rest. `reachable_inv` assembles those theorems by
 induction over the transition system Veil generates, the one the run

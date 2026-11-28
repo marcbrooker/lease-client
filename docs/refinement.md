@@ -121,7 +121,7 @@ the frame lemma's proof constrains something: adding the response bit
 
 `LockRefinement/Invariants.lean` adds the fencing properties to those runs.
 `Models.LockClient.Spec`, the module the refinement imports, carries an
-inductive invariant for P2 and P3 (`scripts/veil_spec.py`). Veil proves
+inductive invariant for P2, P3 and P4 (`scripts/veil_spec.py`). Veil proves
 each of its verification conditions with cvc5, reconstructs the proof as a
 Lean term (`veil.smt.trust false`), and adds it as a theorem named after
 the action and clause.
@@ -137,6 +137,9 @@ the action and clause.
 - `run_fencing`: so every model state along every run of the Rust core
   satisfies P2 and P3, given `fencedLocksRow` (A6, a fenced write's
   transaction writes the lock row).
+- `reachable_owner_only` and `run_owner_only`: the same for P4, that a
+  heartbeat or release write the store would apply is by the client the
+  store names, at its fence.
 
 All of this is kernel-checked with Lean's standard axioms only.
 
@@ -223,7 +226,7 @@ counter. That is a test of the hypotheses, not a proof of them.
   deliver an older timed-out write after a newer one also timed out; the
   model monitor sees this in 22 of 600 simulated runs. The run theorems say
   nothing about such runs (`docs/veil-model.md`, "Limits").
-- **The protocol properties.** P2 and P3 are proved for all sizes and along
+- **The protocol properties.** P2, P3 and P4 are proved for all sizes and along
   every run of the core. P1 is proved for all sizes, trusting cvc5, on a
   separate module. P5 comes from model checking two clients with bounded
   time, versions and nonces (`docs/veil-model.md`). The chain to the Rust
@@ -263,5 +266,6 @@ and with the assumption `fencedLocksRow` and the P2/P3 invariant.
   `env_same`, `next_split`, and the run theorems (`run_core`, `run_restart`,
   `run_R`, `run_reachable`, `run_is_valid`).
 - `LockRefinement/Invariants.lean`: `vc_tr`, `reachable_inv`,
-  `reachable_fencing` and `run_fencing`.
+  `reachable_fencing`, `run_fencing`, `reachable_owner_only` and
+  `run_owner_only`.
 - `LockRefinement/Audit.lean`: axiom audit.

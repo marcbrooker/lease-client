@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Derives Models/LockClient/Spec.lean, the Veil module the refinement proof
 imports, from verification/veil/LockClient/Protocol.lean, and with it the
-inductive invariant that proves P2 and P3 at every size.
+inductive invariant that proves P2, P3 and P4 at every size.
 
 The module is Protocol.lean up to and including `#gen_spec`, so its state,
 actions and transition system are exactly the model's: the same text,
@@ -13,8 +13,9 @@ alone:
 - the `state_constraint`s are dropped. They prune the model checker's
   search and are not part of the transition system (its `assumptions` are
   only the module's `assumption`s);
-- the safety properties other than P2 (`fence_monotonic`) and P3
-  (`fenced_ordered`) are dropped: they are not proved by induction yet.
+- the safety properties other than P2 (`fence_monotonic`), P3
+  (`fenced_ordered`) and P4 (`owner_only`) are dropped: they are not
+  proved by induction yet.
 
 And these add the proof:
 
@@ -23,7 +24,7 @@ And these add the proof:
   it P3 is false (the `fenced_ordered` model check with
   `fencedLocksRow := false`);
 - the invariant clauses in INVARIANTS;
-- `#check_invariants`, which proves that the clauses, with P2 and P3, hold
+- `#check_invariants`, which proves that the clauses, with P2, P3 and P4, hold
   initially and are preserved by every action, and `#gen_theorems`, which
   adds each proved verification condition as a Lean theorem;
 - `veil.smt.trust false`: cvc5's answers are reconstructed as Lean proofs,
@@ -88,9 +89,20 @@ invariant [read_response] rd C = answered → rdVer C ≤ sVer ∧ (sVer = rdVer
 -- Fenced writes commit at the store's current fence, which never falls.
 invariant [resource_fence] resFence ≤ sFence
 invariant [no_open_snapshot] ¬ fb C
+
+-- P4: the same facts about the store's owner. While the store is still at
+-- the version a session write expects, or a holder or a response describes,
+-- it names the client that has it.
+invariant [session_request_owner]
+  rq C ≠ empty ∧ rqKind C ≠ acq ∧ sVer = rqExpect C → sOwner = C
+invariant [session_zombie_owner] zb C ∧ zbKind C ≠ acq ∧ sVer = zbExpect C → sOwner = C
+invariant [holder_owner] holds C ∧ sVer = myVer C → sOwner = C
+invariant [applied_owner] rq C = answered ∧ rsOk C ∧ sVer = rqExpect C + 1 → sOwner = C
+invariant [conflict_owner] rq C = answered ∧ ¬ rsOk C ∧ sVer = rsVer C → (rsMine C ↔ sOwner = C)
+invariant [read_owner] rd C = answered ∧ sVer = rdVer C → (rdMine C ↔ sOwner = C)
 """
 
-KEEP_SAFETY = {"fence_monotonic", "fenced_ordered"}
+KEEP_SAFETY = {"fence_monotonic", "fenced_ordered", "owner_only"}
 
 # The P1 module (`p1_text`) is the same model with these P1 clauses added. It
 # is checked with cvc5's answers trusted: rebuilding Lean proofs for its

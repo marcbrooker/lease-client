@@ -37,10 +37,12 @@ not mechanised.
 | P1 mutual exclusion | `mutual_exclusion`: no two clients hold a lease they judge valid |
 | P2 fence monotonicity | `fence_monotonic`: the store's fence never decreases |
 | P3 fenced effects ordered | `fenced_ordered`: committed fenced writes have non-decreasing fences |
+| P4 only the owner renews or releases | `owner_only`: a heartbeat or release write the store would apply is by the client the store names, at its fence |
 | P5 no spurious loss | `no_spurious_loss`: a client never concludes from a `Conflict` that it lost a lock held by a write it still tracks (narrowed on 2026-11-24, see below) |
 
-P4 holds by construction: the hb and rel writes are conditional on the version
-the holder last wrote. P6 and P7 appear as design flags (below). P8 belongs to
+P4 (`owner_only`) says that a heartbeat or release write the store would
+apply is by the client the store names, at its fence: those writes are
+conditional on the version the holder last wrote. P6 and P7 appear as design flags (below). P8 belongs to
 the Rust core: the Aeneas proofs show it per step (README, "What is
 proved"). P9 and P10 are not modelled. The simulation tests P9, and the
 Aeneas proofs show the core's part of it, the poll cadence, per step.
@@ -63,7 +65,7 @@ mutation that passed would mean the model cannot see that mistake.
 | 6 | After `Unknown`, lease from the latest request, not the writer nonce | `mutual_exclusion` | violated, 19 steps |
 | 7 | SDK retries, conflict taken at face value | `no_spurious_loss` | violated, 7 steps |
 | 8 | DSQL fenced transaction only reads the lock row | `fenced_ordered` | violated, 16 steps |
-| 9 | Waiters steal at once (`waitMin = 0`), P1 off | no violation of P2, P3, P5 | no violation, 17,895,192 states (exhaustive) |
+| 9 | Waiters steal at once (`waitMin = 0`), P1 off | no violation of P2 to P5 | no violation, 17,895,192 states (exhaustive) |
 
 These are the results after fenced writes were allowed to arrive late
 (below, 2026-11-25). Before that, runs 1 and 9 explored 7,699,926 and
@@ -73,7 +75,7 @@ acquire-unknown-resolution-bug1), 8,258,662 and 14,965,454; before the
 2026-11-24 model changes (below), 10,781,936 and 35,802,940. The other
 mutations failed with the same trace lengths each time.
 
-Run 9 shows that fencing needs no timing assumption. In run 1, fenced writes
+Run 9 shows that fencing, and P4, need no timing assumption. In run 1, fenced writes
 already ignore lease validity, so a holder that pauses past its lease is
 covered. Run 9 goes further and drops waiting entirely.
 
@@ -146,12 +148,12 @@ when a resolving read showed one (`recvHeartbeatResolve`).
   heartbeat followed by a steal (that needs version 3). The run-6 bug also has
   a heartbeat form, which this bound excludes; the acquire form is the one
   found.
-- P2 and P3 are proved for every size by an inductive invariant. The
+- P2, P3 and P4 are proved for every size by an inductive invariant. The
   module the refinement imports, `Models/LockClient/Spec.lean`, is derived
   from this file up to `#gen_spec` by `scripts/veil_spec.py`. It drops the
   `state_constraint`s (search pruning, not part of the transition system)
-  and the safety properties other than `fence_monotonic` and
-  `fenced_ordered`, and adds `assumption fencedLocksRow` and 16 invariant
+  and the safety properties other than `fence_monotonic`, `fenced_ordered`
+  and `owner_only`, and adds `assumption fencedLocksRow` and 22 invariant
   clauses, listed with comments in the script. `#check_invariants` proves
   the conjunction is initial and preserved by all 23 actions, with cvc5,
   and Veil reconstructs each proof for the Lean kernel. The refinement then

@@ -22,3 +22,5 @@ import LockRefinement.Invariants
 #print axioms LockRefinement.reachable_inv
 #print axioms LockRefinement.reachable_fencing
 #print axioms LockRefinement.run_fencing
+#print axioms LockRefinement.reachable_owner_only
+#print axioms LockRefinement.run_owner_only
