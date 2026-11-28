@@ -547,6 +547,12 @@ Separately:
   sides. `holdSafe_lt_lease` shows `H` is below the lease. Writing this proof
   showed the previous formula could be 1 to 2 ms too generous; it no longer
   is.
+- **The clock argument** (`holder_acts_before_takeover`,
+  `LockCore/Clocks.lean`). Over real time, with each client's clock off by
+  a rate of up to ρ and read in whole milliseconds, that inequality makes a
+  holder's action, checked valid and landing within δ, come before any
+  waiter's takeover. A concrete counterexample shows that one more
+  millisecond of hold window breaks it.
 
 **Refinement** (`verification/refinement`, details in
 [`docs/refinement.md`](docs/refinement.md)):
@@ -822,9 +828,11 @@ produces a counterexample:
   `lock_core::hold_window`, which is proved to compute exactly the largest
   window satisfying spec 3.2's real-time inequality (millisecond rounding
   included), and that window is proved shorter than the lease, the model's
-  `holdMax < waitMin`. The argument that the inequality makes the model's
-  discrete time sound for real, drifting clocks is in spec 3.2, not
-  mechanised.
+  `holdMax < waitMin`. Spec 3.2's real-time argument is proved as well
+  (`holder_acts_before_takeover`): on clocks that drift by up to ρ and are
+  read in whole milliseconds, a holder's action lands before a waiter's
+  takeover. That the model's discrete time describes such clocks is argued
+  in spec 3.2, not mechanised.
 - **The refinement is conditional.** It needs the configuration the core
   implements: every design flag on, the model's wait time equal to the lease,
   and the model's version bound above every `u64`.

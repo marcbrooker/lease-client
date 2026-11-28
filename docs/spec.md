@@ -317,9 +317,21 @@ as `(L - 1) / (1+ρ)`. The inequality above includes both.
 (Aeneas) proves it is exactly the largest `H` satisfying the inequality, with
 no overflow. `holdSafe_lt_lease` proves such an `H` is below `L`, the Veil
 model's `holdMax < waitMin` for the identifications the refinement makes
-(`holdMax` = `H`, `waitMin` = `L`). The step from the inequality to the
-real-time argument above, over continuous time with drifting clocks, is
-not mechanised.
+(`holdMax` = `H`, `waitMin` = `L`).
+
+The real-time argument above is proved too, over real-valued time with
+clocks whose rate error is at most ρ and which the core reads in whole
+milliseconds (`holder_acts_before_takeover`,
+`verification/aeneas/LockCore/Clocks.lean`). If `H` satisfies the
+inequality, a holder's action that `is_valid` allowed, taking effect within
+`δ` of the check, lands before any waiter takes over: one that started
+timing the holder's version after its write was sent, and waits until its
+own clock shows `L` more whole milliseconds. An `example` there shows the
+rounding terms are needed: with `L = 10`, exact clocks and no pause, the
+inequality allows `H = 8`, and `H = 9` lets a waiter whose clock reads
+0.999 ms ahead take over while the holder can still act. What remains
+argued, not mechanised, is that the Veil model's single discrete clock,
+with `holdMax = H` and `waitMin = L`, describes every such real-time run.
 
 The formula before this proof, `floor((1 - ρ) * (floor(L / (1 + ρ)) - δ))`,
 allowed `H` one or two milliseconds too large once millisecond rounding is

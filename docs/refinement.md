@@ -193,9 +193,11 @@ outside the core.
 - **Clock.** The core's `now` equals the model's real time. The hold window
   is proved to satisfy spec 3.2's inequality, millisecond rounding included
   (`hold_window_spec`), and to be below the lease (`holdSafe_lt_lease`), the
-  model's `holdMax < waitMin`. That the inequality makes the model's
-  discrete time a sound abstraction of drifting real clocks is argued in
-  spec 3.2, not proved.
+  model's `holdMax < waitMin`. The real-time argument behind it is proved
+  for drifting clocks read in whole milliseconds
+  (`holder_acts_before_takeover`, spec 3.2). That the model's single
+  discrete clock is a sound abstraction of those clocks is argued, not
+  proved.
 - **Nonces.** The driver passes the model's next nonce, which is fresh and
   non-zero. In a real deployment, nonces are random and unique (A9), and that
   maps injectively onto the model's counter.

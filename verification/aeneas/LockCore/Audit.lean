@@ -4,6 +4,7 @@ Axiom audit. `scripts/verify-aeneas.sh` fails if any theorem below depends on
 `Quot.sound`.
 -/
 import LockCore.Proofs
+import LockCore.Clocks
 
 #print axioms LockCore.step_spec
 #print axioms LockCore.step_release_spec
@@ -12,6 +13,7 @@ import LockCore.Proofs
 #print axioms LockCore.hold_window_spec
 #print axioms LockCore.holdSafe_lt_lease
 #print axioms LockCore.config_spec
+#print axioms LockCore.Clocks.holder_acts_before_takeover
 #print axioms LockCore.decide_spec
 #print axioms LockCore.is_valid_spec
 #print axioms LockCore.condition_holds_spec

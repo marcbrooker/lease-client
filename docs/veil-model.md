@@ -26,9 +26,11 @@ Clock-rate error and pauses are folded into two real-time constants:
 `holdMax` (how long a holder may act after its lease start) and `waitMin`
 (how long a waiter waits). The spec's `H` formula is what makes
 `holdMax < waitMin` true in a real deployment. The integer arithmetic is
-proved (`hold_window_spec`, `holdSafe_lt_lease` in the Aeneas proofs); the
-argument from drifting real clocks to the model's discrete time is spec 3.2's,
-not mechanised.
+proved (`hold_window_spec`, `holdSafe_lt_lease` in the Aeneas proofs), and
+so is spec 3.2's real-time argument that the inequality keeps a holder's
+actions before a waiter's takeover on drifting clocks
+(`holder_acts_before_takeover`). That the model's discrete time describes
+those clocks is argued, not mechanised.
 
 ## Properties
 
