@@ -575,13 +575,22 @@ Separately:
   changes what the relation reads of client `c`. `next_split` shows those
   actions and `c`'s together are all 23 of the model's.
 
-**Evidence the proofs constrain behaviour.** Each of these one-line Rust
-mutations makes a proof fail:
+**Evidence the proofs constrain behaviour.** `python3
+scripts/proof_mutants.py` (about 20 minutes) applies each of these small
+mutations in a separate worktree, rebuilds, and requires the named proof
+to fail:
 
-- dating an acquired lease from the response time;
-- dating a renewed lease from the response time;
-- forgetting a timed-out write instead of tracking it;
-- reading forever, or ignoring a `Release`, while a heartbeat is unresolved.
+| Mutant | Change | Fails |
+|---|---|---|
+| `acquired-at-response` | date an acquired lease from the response | `step_writing` |
+| `renewed-at-response` | date a renewed lease from the response | `step_renewing` |
+| `forget-timed-out-write` | forget a timed-out write instead of keeping it pending | `step_resolving_sim` (refinement) |
+| `read-forever` | read for ever while a heartbeat is unresolved | `step_release_spec` |
+| `ignore-release` | drop a `Release` while a heartbeat is unresolved | `step_release_spec` |
+| `wake-at-lease-end` | sleep to the lease's end instead of polling | `wake_at_spec` |
+| `config-poll` | configure the poll interval as the lease | `config_spec` |
+| `condition-never-holds` | report every write that did not apply as `Conflict` | `condition_holds_spec` |
+| `heartbeat-wrong-fence` | send a heartbeat with another session's fence (Veil model) | `owner_only`, model check 1 |
 
 **Fencing at every size, along every run** (`verification/refinement`,
 `LockRefinement/Invariants.lean`; the invariant is in

@@ -208,15 +208,15 @@ takes 1.92 s at seed 153, over that seed's bound (`no-poll` in
 `waiting_wake_polls` for the core's steps, and `config_spec` for the poll
 interval the core is configured with. `no-poll` sets that interval to the
 lease in `lock_core::config`, and it fails `config_spec` as well as the
-simulation (checked once by hand, like the mutant below). What is left to
+simulation (`config-poll` in `scripts/proof_mutants.py`). What is left to
 the simulation is the driver: converting the heartbeat period to
 milliseconds, and delivering wake-ups on time.
 
-The proofs were checked once against the opposite mutant, by hand rather
-than by a script: a core whose `wake_at` returns the lease's end, extracted
-with Aeneas. The strengthened `wake_at_spec` no longer holds, and with that
-lemma cut back to the deadline bound alone, `decide_sleep_spec` (on which
-`step_sleep_polls` rests) is left with the goal `w ≤ now + poll`.
+The proofs are also checked against the opposite mutant, a core whose
+`wake_at` returns the lease's end (`wake-at-lease-end`): `wake_at_spec`
+fails. Checked once by hand, with that lemma cut back to the deadline bound
+alone, `decide_sleep_spec` (on which `step_sleep_polls` rests) is left with
+the goal `w ≤ now + poll`.
 
 A driver bug the proofs cannot see is caught. With the hold window set too
 large, the nominal scenario (200 seeds) reports P1 violations. Each oracle
