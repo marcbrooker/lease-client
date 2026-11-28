@@ -227,7 +227,8 @@ treats its lease as valid for `H` after it sent the renewal that started it.
 - `heartbeat_period`, `rpc_timeout` and `retry_backoff` are each at least
   1 ms (zero would renew, poll or retry in a busy loop);
 - `max(heartbeat_period, rpc_timeout) + rpc_timeout`, divided by
-  `1 - max_clock_rate_error_ppm / 10^6`, is shorter than the hold window, so a renewal answered within its timeout extends the lease
+  `1 - max_clock_rate_error_ppm / 10^6`, is shorter than the hold window
+  (`heartbeat_fits_spec`), so a renewal answered within its timeout extends the lease
   before it lapses (a renewal goes out only once the previous one is
   answered, so renewals can be `rpc_timeout` apart);
 - the lease, pause bound and heartbeat period each fit in an `i64` of
@@ -530,6 +531,11 @@ Separately:
   from `hold_window` (so it is below the lease), and sets the poll interval
   to the heartbeat period, at least 1 ms. The driver only converts its
   `Duration`s to whole milliseconds.
+- **Heartbeats fit the hold window** (`heartbeat_fits_spec`).
+  `lock_core::heartbeat_fits`, which `Config::core` uses for the rule
+  above, accepts a configuration only if, in nanoseconds,
+  `(max(heartbeat_period, rpc_timeout) + rpc_timeout) / (1 - ρ)` is below
+  the hold window, and never overflows.
 - **Lease validity.** `is_valid` is true only within `hold` of the lease
   start.
 - **A conflict means the condition failed** (`condition_holds_spec`). After

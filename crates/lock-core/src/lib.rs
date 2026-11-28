@@ -862,6 +862,36 @@ pub fn config(lease: Millis, pause: Millis, ppm: u32, heartbeat: Millis) -> Opti
     }
 }
 
+/// The longest `std::time::Duration`, in nanoseconds.
+const MAX_DURATION_NS: u128 = u64::MAX as u128 * 1_000_000_000 + 999_999_999;
+
+/// Whether heartbeats keep a lease valid without a gap (spec 3.2). A renewed
+/// lease is dated from its heartbeat's send, so the heartbeat's answer must
+/// arrive before the hold window it extends runs out. Consecutive sends are up
+/// to `max(heartbeat, rpc_timeout)` apart, and the answer takes up to
+/// `rpc_timeout` more, both measured by timers that may run slow by the clock
+/// rate error `ρ = ppm / 10^6`. So the rule is
+/// `(max(heartbeat, rpc_timeout) + rpc_timeout) / (1 - ρ) < hold`.
+/// `heartbeat` and `rpc_timeout` are in nanoseconds, at most a `Duration`'s
+/// range, and `hold` in milliseconds. Proved in Lean (`heartbeat_fits_spec`).
+// The rounded-up division is written out: `u128::div_ceil` has no Aeneas model.
+#[allow(clippy::manual_div_ceil)]
+pub fn heartbeat_fits(heartbeat: u128, rpc_timeout: u128, ppm: u32, hold: Millis) -> bool {
+    let m: u128 = 1_000_000;
+    let r = ppm as u128;
+    if r >= m || heartbeat > MAX_DURATION_NS || rpc_timeout > MAX_DURATION_NS {
+        return false;
+    }
+    let spacing = if heartbeat > rpc_timeout {
+        heartbeat
+    } else {
+        rpc_timeout
+    };
+    let timers = spacing + rpc_timeout;
+    let raw = (timers * m + (m - r) - 1) / (m - r);
+    raw < hold as u128 * m
+}
+
 /// Whether a conditional write that expected version `expect` (`None`: no
 /// record) would apply to `current`, the record read after it (`None`:
 /// absent). A store adapter whose write certainly did not apply may report

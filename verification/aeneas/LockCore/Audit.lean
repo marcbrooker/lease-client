@@ -13,6 +13,7 @@ import LockCore.Clocks
 #print axioms LockCore.hold_window_spec
 #print axioms LockCore.holdSafe_lt_lease
 #print axioms LockCore.config_spec
+#print axioms LockCore.heartbeat_fits_spec
 #print axioms LockCore.Clocks.holder_acts_before_takeover
 #print axioms LockCore.decide_spec
 #print axioms LockCore.is_valid_spec

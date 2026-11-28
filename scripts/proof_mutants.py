@@ -152,6 +152,14 @@ MUTANTS = [
         ["config_spec"],
     ),
     Mutant(
+        "heartbeat-fits-no-rate",
+        "the heartbeat rule ignores the clock rate error",
+        "aeneas", CORE,
+        "    let raw = (timers * m + (m - r) - 1) / (m - r);",
+        "    let raw = (timers * m + m - 1) / m;",
+        ["heartbeat_fits_spec"],
+    ),
+    Mutant(
         "condition-never-holds",
         "a write that did not apply is always reported as Conflict",
         "aeneas", CORE,

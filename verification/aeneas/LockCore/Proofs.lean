@@ -291,6 +291,72 @@ theorem config_spec (lease pause : Std.U64) (ppm : Std.U32) (heartbeat : Std.U64
       simp only
       omega
 
+@[progress]
+theorem max_duration_ns_spec :
+    MAX_DURATION_NS ⦃ i => i.val = 18446744073709551615 * 1000000000 + 999999999 ⦄ := by
+  unfold MAX_DURATION_NS
+  progress as ⟨i, hi⟩
+  have hiv : i.val = 18446744073709551615 := by
+    subst hi; simp [core.num.U64.MAX, U64.rMax]
+  progress as ⟨j, hj⟩
+  progress as ⟨k, hk⟩
+  scalar_tac
+
+/-- Heartbeats keep the lease valid without a gap (spec 3.2): if
+`heartbeat_fits` accepts a configuration, the clock rate error is below
+100% and, in nanoseconds, `(max(heartbeat, rpc_timeout) + rpc_timeout) /
+(1 - ρ) < hold`, written without division. The arithmetic does not
+overflow. -/
+theorem heartbeat_fits_spec (hb rpc : Std.U128) (ppm : Std.U32) (hold : Std.U64) :
+    heartbeat_fits hb rpc ppm hold ⦃ b => b = true →
+      ppm.val < 1000000 ∧
+      (max hb.val rpc.val + rpc.val) * 1000000 < hold.val * 1000000 * (1000000 - ppm.val) ⦄ := by
+  unfold heartbeat_fits
+  progress as ⟨r, hr⟩
+  have hrv : r.val = ppm.val := by simp [hr]
+  split
+  · simp
+  · rename_i h0
+    progress as ⟨mx, hmx⟩
+    split
+    · simp
+    · rename_i h1
+      split
+      · simp
+      · rename_i h2
+        have hr0 : r.val < 1000000 := by scalar_tac
+        have hb1 : hb.val ≤ 18446744073709551615 * 1000000000 + 999999999 := by scalar_tac
+        have hr1 : rpc.val ≤ 18446744073709551615 * 1000000000 + 999999999 := by scalar_tac
+        have hhold : hold.val ≤ 18446744073709551615 := by scalar_tac
+        obtain ⟨sp, hsp, hspv⟩ : ∃ sp : Std.U128,
+            (if hb > rpc then ok hb else ok rpc) = ok sp ∧ sp.val = max hb.val rpc.val := by
+          split
+          · exact ⟨hb, rfl, by scalar_tac⟩
+          · exact ⟨rpc, rfl, by scalar_tac⟩
+        have hsp1 : sp.val ≤ 18446744073709551615 * 1000000000 + 999999999 := by
+          rw [hspv]; exact max_le hb1 hr1
+        rw [hsp, bind_ok]
+        progress as ⟨t, ht⟩
+        have htb : t.val * 1000000 ≤ U128.max := by scalar_tac
+        progress as ⟨i1, hi1⟩
+        progress as ⟨d, hd⟩
+        progress as ⟨i3, hi3⟩
+        progress as ⟨i4, hi4⟩
+        progress as ⟨q, hq⟩
+        progress as ⟨i5, hi5⟩
+        have hi5v : i5.val = hold.val := by simp [hi5]
+        progress as ⟨i6, hi6⟩
+        simp only [decide_eq_true_eq]
+        intro hlt
+        refine ⟨by scalar_tac, ?_⟩
+        have hdpos : 0 < d.val := by scalar_tac
+        have key : i4.val < i6.val * d.val :=
+          (Nat.div_lt_iff_lt_mul hdpos).mp (by scalar_tac : i4.val / d.val < i6.val)
+        have : t.val * 1000000 < i6.val * d.val := by scalar_tac
+        rw [← hspv]
+        calc (sp.val + rpc.val) * 1000000 = t.val * 1000000 := by rw [ht]
+          _ < i6.val * d.val := this
+          _ = hold.val * 1000000 * (1000000 - ppm.val) := by rw [hi6, hd, hi5v, hrv]
 /-! ## `decide`: the waiter's choice -/
 
 /-- A waiter's wake-up time is never past its deadline (P8), and never more

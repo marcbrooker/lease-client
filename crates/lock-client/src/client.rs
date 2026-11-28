@@ -173,12 +173,14 @@ impl Config {
         // while validity is judged on CLOCK_MONOTONIC_RAW. NTP slews the
         // first and not the second, so a timer can run slow by up to the
         // clock rate error ρ: the rule is checked on the longest raw time
-        // the timers can take, (spacing + rpc_timeout) / (1 - ρ).
-        let spacing = self.heartbeat_period.max(self.rpc_timeout);
-        let timers = spacing.saturating_add(self.rpc_timeout).as_nanos();
-        let ppm = u128::from(self.max_clock_rate_error_ppm);
-        let raw = (timers * 1_000_000).div_ceil(1_000_000 - ppm);
-        if raw >= hold.as_nanos() {
+        // the timers can take, (spacing + rpc_timeout) / (1 - ρ)
+        // (`lock_core::heartbeat_fits`, proved in Lean).
+        if !lock_core::heartbeat_fits(
+            self.heartbeat_period.as_nanos(),
+            self.rpc_timeout.as_nanos(),
+            self.max_clock_rate_error_ppm,
+            hold.as_millis() as u64,
+        ) {
             return Err(Error::Config(format!(
                 "the larger of heartbeat period {:?} and rpc_timeout {:?}, plus rpc_timeout, \
                  allowing for the clock rate error, must be shorter than the hold time {:?} \

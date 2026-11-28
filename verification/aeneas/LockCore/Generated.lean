@@ -455,7 +455,7 @@ def abandon (release : Bool) : Result (State × Command) := do
   else ok (State.Idle, Command.Expired)
 
 /-- [lock_core::lease_start]:
-    Source: 'crates/lock-core/src/lib.rs', lines 888:0-895:1
+    Source: 'crates/lock-core/src/lib.rs', lines 918:0-925:1
     Visibility: public -/
 def lease_start (s : State) : Result (Option Std.U64) := do
   match s with
@@ -470,7 +470,7 @@ def lease_start (s : State) : Result (Option Std.U64) := do
   | State.Releasing => ok none
 
 /-- [lock_core::is_valid]:
-    Source: 'crates/lock-core/src/lib.rs', lines 880:0-885:1
+    Source: 'crates/lock-core/src/lib.rs', lines 910:0-915:1
     Visibility: public -/
 def is_valid (cfg : Config) (s : State) (now : Std.U64) : Result Bool := do
   let o ← lease_start s
@@ -786,8 +786,49 @@ def config
     then ok (some { lease, hold := hold1, poll := 1#u64 })
     else ok (some { lease, hold := hold1, poll := heartbeat })
 
+/-- [lock_core::MAX_DURATION_NS]
+    Source: 'crates/lock-core/src/lib.rs', lines 866:0-866:77 -/
+@[global_simps, irreducible]
+def MAX_DURATION_NS : Result Std.U128 := do
+  let i ← lift (UScalar.cast .U128 core.num.U64.MAX)
+  let i1 ← i * 1000000000#u128
+  i1 + 999999999#u128
+
+/-- [lock_core::heartbeat_fits]:
+    Source: 'crates/lock-core/src/lib.rs', lines 879:0-893:1
+    Visibility: public -/
+def heartbeat_fits
+  (heartbeat : Std.U128) (rpc_timeout : Std.U128) (ppm : Std.U32)
+  (hold1 : Std.U64) :
+  Result Bool
+  := do
+  let r ← lift (UScalar.cast .U128 ppm)
+  if r >= 1000000#u128
+  then ok false
+  else
+    let i ← MAX_DURATION_NS
+    if heartbeat > i
+    then ok false
+    else
+      if rpc_timeout > i
+      then ok false
+      else
+        let spacing ←
+          if heartbeat > rpc_timeout
+          then ok heartbeat
+          else ok rpc_timeout
+        let timers ← spacing + rpc_timeout
+        let i1 ← timers * 1000000#u128
+        let i2 ← 1000000#u128 - r
+        let i3 ← i1 + i2
+        let i4 ← i3 - 1#u128
+        let raw ← i4 / i2
+        let i5 ← lift (UScalar.cast .U128 hold1)
+        let i6 ← i5 * 1000000#u128
+        ok (raw < i6)
+
 /-- [lock_core::condition_holds]:
-    Source: 'crates/lock-core/src/lib.rs', lines 871:0-877:1
+    Source: 'crates/lock-core/src/lib.rs', lines 901:0-907:1
     Visibility: public -/
 def condition_holds
   (expect : Option Std.U64) (current : Option Record) : Result Bool := do
@@ -801,7 +842,7 @@ def condition_holds
     | some r => ok (r.version = v)
 
 /-- [lock_core::fence]:
-    Source: 'crates/lock-core/src/lib.rs', lines 901:0-908:1
+    Source: 'crates/lock-core/src/lib.rs', lines 931:0-938:1
     Visibility: public -/
 def fence (s : State) : Result (Option Std.U64) := do
   match s with
