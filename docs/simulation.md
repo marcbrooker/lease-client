@@ -204,10 +204,13 @@ the model monitor catches it (`pending-from-latest`, below).
 The P9 oracle catches the bug fixed for unveil acquire-unknown-resolution-bug5:
 with waiters polling only once per lease, a takeover after a holder crash
 takes 1.92 s at seed 153, over that seed's bound (`no-poll` in
-`sim_mutants.py`). The core's half of this is now also proved
-(`step_sleep_polls` and `waiting_wake_polls`). `no-poll` breaks the driver's
-half instead, by setting `poll` to the lease, which no proof covers, so the
-simulation remains the only check on it.
+`sim_mutants.py`). This is now also proved: `step_sleep_polls` and
+`waiting_wake_polls` for the core's steps, and `config_spec` for the poll
+interval the core is configured with. `no-poll` sets that interval to the
+lease in `lock_core::config`, and it fails `config_spec` as well as the
+simulation (checked once by hand, like the mutant below). What is left to
+the simulation is the driver: converting the heartbeat period to
+milliseconds, and delivering wake-ups on time.
 
 The proofs were checked once against the opposite mutant, by hand rather
 than by a script: a core whose `wake_at` returns the lease's end, extracted

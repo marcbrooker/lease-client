@@ -237,9 +237,10 @@ conflicts, and waits out a second lease. The core's part of this is proved
 per step. `step_sleep_polls` shows that every timer the core sets fires no
 more than `poll` after `now`, and `waiting_wake_polls` shows that a waiter
 woken before its deadline, whose lock is neither released nor past its
-lease, issues a read. The time bound itself, the driver setting `poll` to
-the heartbeat period, and the driver waking the core on time are tested,
-not proved.
+lease, issues a read. `config_spec` shows that the core's `poll` is the
+heartbeat period in whole milliseconds (at least 1). The time bound itself,
+the driver's conversion of its `Duration`s to milliseconds, and the driver
+waking the core on time are tested, not proved.
 
 ### P10. Encoding round-trips and fails closed — K, T
 

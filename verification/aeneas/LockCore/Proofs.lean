@@ -259,6 +259,38 @@ theorem holdSafe_lt_lease {L P r h : Nat} (hs : HoldSafe L P r h) : h < L := by
   have := Nat.le_of_mul_le_mul_right h3 hpos
   omega
 
+/-- The core's configuration, as the driver builds it (`Config::core`): the
+lease as given, the largest safe hold window, which is below the lease, and
+a poll interval equal to the heartbeat period (at least 1 ms), so a waiter
+re-reads at the rate a live holder changes the version (P9). -/
+theorem config_spec (lease pause : Std.U64) (ppm : Std.U32) (heartbeat : Std.U64) :
+    config lease pause ppm heartbeat ⦃ o => ∀ c, o = some c →
+      c.lease = lease ∧ c.poll.val = max heartbeat.val 1 ∧
+      HoldSafe lease.val pause.val ppm.val c.hold.val ∧
+      ¬ HoldSafe lease.val pause.val ppm.val (c.hold.val + 1) ∧
+      c.hold.val < c.lease.val ⦄ := by
+  unfold config
+  progress with hold_window_spec as ⟨o, ho, _⟩
+  cases o with
+  | none => simp
+  | some h =>
+    obtain ⟨hs, hmax⟩ := ho h rfl
+    have hlt := holdSafe_lt_lease hs
+    simp only []
+    split
+    · rename_i h0
+      simp only [WP.spec_ok, Option.some.injEq]
+      rintro c rfl
+      subst h0
+      simp_all
+    · rename_i h0
+      have : heartbeat.val ≠ 0 := by intro hz; exact h0 (by scalar_tac)
+      simp only [WP.spec_ok, Option.some.injEq]
+      rintro c rfl
+      refine ⟨rfl, ?_, hs, hmax, hlt⟩
+      simp only
+      omega
+
 /-! ## `decide`: the waiter's choice -/
 
 /-- A waiter's wake-up time is never past its deadline (P8), and never more

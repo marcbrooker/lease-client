@@ -11,6 +11,7 @@ import LockCore.Proofs
 #print axioms LockCore.waiting_wake_polls
 #print axioms LockCore.hold_window_spec
 #print axioms LockCore.holdSafe_lt_lease
+#print axioms LockCore.config_spec
 #print axioms LockCore.decide_spec
 #print axioms LockCore.is_valid_spec
 #print axioms LockCore.observe_spec

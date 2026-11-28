@@ -455,7 +455,7 @@ def abandon (release : Bool) : Result (State × Command) := do
   else ok (State.Idle, Command.Expired)
 
 /-- [lock_core::lease_start]:
-    Source: 'crates/lock-core/src/lib.rs', lines 855:0-862:1
+    Source: 'crates/lock-core/src/lib.rs', lines 874:0-881:1
     Visibility: public -/
 def lease_start (s : State) : Result (Option Std.U64) := do
   match s with
@@ -470,7 +470,7 @@ def lease_start (s : State) : Result (Option Std.U64) := do
   | State.Releasing => ok none
 
 /-- [lock_core::is_valid]:
-    Source: 'crates/lock-core/src/lib.rs', lines 847:0-852:1
+    Source: 'crates/lock-core/src/lib.rs', lines 866:0-871:1
     Visibility: public -/
 def is_valid (cfg : Config) (s : State) (now : Std.U64) : Result Bool := do
   let o ← lease_start s
@@ -771,8 +771,23 @@ def hold_window
           else let i11 ← lift (UScalar.cast .U64 i9)
                ok (some i11)
 
+/-- [lock_core::config]:
+    Source: 'crates/lock-core/src/lib.rs', lines 854:0-863:1
+    Visibility: public -/
+def config
+  (lease : Std.U64) (pause : Std.U64) (ppm : Std.U32) (heartbeat : Std.U64) :
+  Result (Option Config)
+  := do
+  let o ← hold_window lease pause ppm
+  match o with
+  | none => ok none
+  | some hold1 =>
+    if heartbeat = 0#u64
+    then ok (some { lease, hold := hold1, poll := 1#u64 })
+    else ok (some { lease, hold := hold1, poll := heartbeat })
+
 /-- [lock_core::fence]:
-    Source: 'crates/lock-core/src/lib.rs', lines 868:0-875:1
+    Source: 'crates/lock-core/src/lib.rs', lines 887:0-894:1
     Visibility: public -/
 def fence (s : State) : Result (Option Std.U64) := do
   match s with

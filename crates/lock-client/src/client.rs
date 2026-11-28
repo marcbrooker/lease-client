@@ -186,14 +186,18 @@ impl Config {
                 self.heartbeat_period, self.rpc_timeout, hold, self.lease
             )));
         }
-        Ok(lock_core::Config {
-            // The same rounding `hold` used, so the waiter waits exactly the
-            // lease the hold window was derived from.
-            lease: ms_floor("lease", self.lease)?,
-            hold: hold.as_millis() as u64,
-            // A waiter re-reads once per heartbeat period, the rate at which
-            // a live holder changes the version (spec 3.1 step 3, P9).
-            poll: ms_floor("heartbeat_period", self.heartbeat_period)?.max(1),
+        // The same roundings `hold` used, so the waiter waits exactly the
+        // lease the hold window was derived from. The core sets the hold
+        // window, and the poll interval from the heartbeat period
+        // (`config_spec`).
+        lock_core::config(
+            ms_floor("lease", self.lease)?,
+            ms_ceil("max_pause", self.max_pause)?,
+            self.max_clock_rate_error_ppm,
+            ms_floor("heartbeat_period", self.heartbeat_period)?,
+        )
+        .ok_or_else(|| {
+            Error::Config("lease is too short for the pause bound and clock error".into())
         })
     }
 }

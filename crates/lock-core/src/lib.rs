@@ -843,6 +843,25 @@ pub fn hold_window(lease: Millis, pause: Millis, ppm: u32) -> Option<Millis> {
     Some((n - 1) as u64)
 }
 
+/// The core's configuration from the driver's settings, all in whole
+/// milliseconds: lease `lease`, pause bound `pause`, clock rate error `ppm`
+/// and heartbeat period `heartbeat`. The hold window is [`hold_window`]'s. A
+/// waiter re-reads once per heartbeat period, at least 1 ms, the rate at which
+/// a live holder changes the version (spec 3.1 step 3, P9). `None` if
+/// [`hold_window`] is. Proved in Lean (`config_spec`).
+// A match, not `Option::map` with a closure, keeps the Aeneas model plain.
+#[allow(clippy::manual_map)]
+pub fn config(lease: Millis, pause: Millis, ppm: u32, heartbeat: Millis) -> Option<Config> {
+    match hold_window(lease, pause, ppm) {
+        None => None,
+        Some(hold) => Some(Config {
+            lease,
+            hold,
+            poll: if heartbeat == 0 { 1 } else { heartbeat },
+        }),
+    }
+}
+
 /// True while the holder may act on its lease (spec 3.2).
 pub fn is_valid(cfg: Config, s: State, now: Millis) -> bool {
     match lease_start(s) {

@@ -99,9 +99,9 @@ MUTANTS = [
     Mutant(
         "no-poll",
         "waiters do not poll, so a takeover after a crash can take two leases (P9)",
-        "crates/lock-client/src/client.rs",
-        """            poll: ms_floor("heartbeat_period", self.heartbeat_period)?.max(1),""",
-        """            poll: ms_floor("lease", self.lease)?,""",
+        "crates/lock-core/src/lib.rs",
+        """            poll: if heartbeat == 0 { 1 } else { heartbeat },""",
+        """            poll: if heartbeat == 0 { 1 } else { lease },""",
         "crashes",
         "P9",
     ),

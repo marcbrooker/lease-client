@@ -523,8 +523,13 @@ Separately:
   woken before its deadline, whose lock is neither released nor past its
   lease, reads the record again (`waiting_wake_polls`). Together: while the
   driver delivers wake-ups on time, a waiter reads at least once per poll
-  interval. The driver chooses `poll` (the heartbeat period) and honours the
-  timer; those parts, and P9's time bound, are tested, not proved.
+  interval. The driver honours the timer; that, and P9's time bound, are
+  tested, not proved.
+- **The core's configuration** (`config_spec`). `lock_core::config`, which
+  `Config::core` uses, keeps the lease it is given, takes the hold window
+  from `hold_window` (so it is below the lease), and sets the poll interval
+  to the heartbeat period, at least 1 ms. The driver only converts its
+  `Duration`s to whole milliseconds.
 - **Lease validity.** `is_valid` is true only within `hold` of the lease
   start.
 - **The hold window** (`hold_window_spec`). `lock_core::hold_window`, which
