@@ -125,7 +125,9 @@ refinement proof (`docs/refinement.md`) connects V to the Rust core.
 At any real time, at most one client believes it holds a given lock *and*
 judges its lease valid. Proved at every size by an inductive invariant
 whose verification conditions cvc5 checks without Lean proofs, and
-model-checked on a small instance; not yet joined to the run theorem.
+model-checked on a small instance. It reaches every run of the Rust core,
+one core or several, through an audited axiom stating that invariant
+(`run_mutex`, `multiRun_mutex`, `docs/refinement.md`).
 
 This holds only under assumptions A1–A4. It is the property most users think
 they are getting, and the one most likely to fail in production, because A3
@@ -174,7 +176,8 @@ write (see 3.4).
 Proved at every size by an inductive invariant whose verification
 conditions cvc5 checks without Lean proofs, on the same module as P1, for
 clients that check the record's writer on a conflict (as the Rust core
-does); model-checked on a small instance; not yet joined to the run theorem.
+does); model-checked on a small instance; carried to every run of the Rust
+core by the same axiom as P1 (`run_no_spurious_loss`).
 
 Narrowed on 2026-11-24 (`docs/refinement.md`). The client knows the send time
 only of requests it still tracks: the current one and one earlier request

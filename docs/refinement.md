@@ -131,6 +131,28 @@ related to its client, its lease check implies the model's `valid`
 (`multiRun_reachable`), and P2, P3 and P4 hold throughout
 (`multiRun_fencing`, `multiRun_owner_only`).
 
+### P1 and P5 along every run, trusting cvc5
+
+P1 and P5 are proved at every size on a separate module, `LockP1`, with
+cvc5's answers trusted (`docs/veil-model.md`). Lean cannot import that
+result as a theorem about `LockProtocol`'s transition system, which the
+refinement uses, so `LockRefinement/Trusted.lean` states it as an axiom:
+`p1_p5_invariant` says the two invariant clauses, `mutex` (guarded by the
+settings the core uses) and `spurious_loss` (guarded by
+`checkWriterOnConflict`), hold in every reachable state of `Sys`. It trusts
+cvc5, and that the two modules, elaborated from the same text by
+`scripts/veil_spec.py`, have the same transition system.
+
+- `run_mutex`: if the core judges its lease valid at the model's time, no
+  other client of the model holds a lease it judges valid.
+- `multiRun_mutex`: two cores of a multi-core run that both judge their
+  leases valid at the same time are the same core.
+- `run_no_spurious_loss` and `multiRun_no_spurious_loss`: P5 along runs.
+
+The axiom audit shows `p1_p5_invariant` in these four theorems and no
+others, and `scripts/check-refinement.sh` fails if any other theorem comes
+to depend on it.
+
 ### Fencing along every run
 
 `LockRefinement/Invariants.lean` adds the fencing properties to those runs.
@@ -229,10 +251,12 @@ counter. That is a test of the hypotheses, not a proof of them.
 
 - **Which instance the properties were checked on.** The runs are runs of
   the model with clients as `u64` and any theory meeting `Good`. Time is
-  bounded by the theory's `maxTime`, which is arbitrary. P2 and P3 carry
-  over to these runs as a theorem (`run_fencing`). P1 is proved at every
-  size (`docs/veil-model.md`), but on a separate module and trusting cvc5,
-  so it does not carry over as a Lean theorem yet. The same is true of P5.
+  bounded by the theory's `maxTime`, which is arbitrary. P2, P3 and P4
+  carry over to these runs as theorems (`run_fencing`, `run_owner_only`).
+  P1 and P5 are proved at every size (`docs/veil-model.md`), but on a
+  separate module and trusting cvc5, so they carry over only through the
+  axiom `p1_p5_invariant` (`LockRefinement/Trusted.lean`): `run_mutex`,
+  `multiRun_mutex`, `run_no_spurious_loss`, `multiRun_no_spurious_loss`.
 - **Environments the model cannot produce.** A run's environment is the
   model's, which keeps one timed-out write per client. A real network can
   deliver an older timed-out write after a newer one also timed out; the
@@ -242,8 +266,8 @@ counter. That is a test of the hypotheses, not a proof of them.
   every run of the core. P1 and P5 are proved for all sizes, trusting
   cvc5, on a separate module (`docs/veil-model.md`). The chain to the Rust
   code is therefore: proved refinement, fencing and P4; an SMT-checked
-  invariant for mutual exclusion and P5, not yet joined to the run theorem; and
-  the assumptions above.
+  invariant for mutual exclusion and P5, joined to the run theorems by an
+  audited axiom; and the assumptions above.
 
 ## Running it
 
@@ -279,6 +303,8 @@ and with the assumption `fencedLocksRow` and the P2/P3 invariant.
 - `LockRefinement/Invariants.lean`: `vc_tr`, `reachable_inv`,
   `reachable_fencing`, `run_fencing`, `reachable_owner_only` and
   `run_owner_only`.
+- `LockRefinement/Trusted.lean`: the axiom `p1_p5_invariant` and `run_mutex`,
+  `multiRun_mutex`, `run_no_spurious_loss`, `multiRun_no_spurious_loss`.
 - `LockRefinement/MultiRuns.lean`: `MultiRun`, a run with a core at every
   client in a set, and `multiRun_run`, `multiRun_R`, `multiRun_reachable`,
   `multiRun_fencing`, `multiRun_owner_only`, `multiRun_is_valid`.

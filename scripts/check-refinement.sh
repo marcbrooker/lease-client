@@ -26,4 +26,16 @@ if grep -q "sorryAx" "$LOG"; then
   print -u2 "a refinement theorem depends on sorry"
   exit 1
 fi
+# The cvc5-checked P1 and P5 invariant is an axiom (Trusted.lean); only the
+# theorems that state they trust it may use it.
+trusted="'LockRefinement\.(run_mutex|run_no_spurious_loss|multiRun_mutex|multiRun_no_spurious_loss)'"
+# Lean wraps long axiom lists; join each one back onto its line first.
+audit=$(awk '/depends on axioms/ { if (b != "") print b; b = $0; next }
+             /^ / && b != "" { b = b $0; next }
+             { if (b != "") print b; b = "" }
+             END { if (b != "") print b }' "$LOG")
+if print -r -- "$audit" | grep "p1_p5_invariant" | grep -vqE "$trusted"; then
+  print -u2 "a refinement theorem outside Trusted.lean depends on p1_p5_invariant"
+  exit 1
+fi
 print "refinement proofs checked; no sorry."

@@ -483,7 +483,9 @@ turns their results into events.
 
 These results are checked by the Lean kernel. No theorem depends on `sorry`.
 The only axioms are Lean's standard three (`propext`, `Classical.choice`,
-`Quot.sound`). The audits print this on every build. Each result is about
+`Quot.sound`). The audits print this on every build. (The four run theorems
+for P1 and P5 also use a trusted axiom for the SMT-checked result; they are
+under "What is proved with an SMT solver".) Each result is about
 the Lean that Aeneas generates from the Rust source, not a hand-written
 model of it. A script regenerates that Lean and requires a byte-for-byte
 match with the checked-in copy.
@@ -691,9 +693,18 @@ These results are weaker than P2, P3 and P4's in two ways:
 - **cvc5's answers are trusted.** Rebuilding Lean proofs for this module's
   verification conditions (2,736 of them at the time) did not finish within
   two hours (13.6 GiB).
-- **They are not yet connected to the run theorem.** They are proved on a
+- **They reach the run theorems through an axiom.** They are proved on a
   separate module built from the same source, not the one the refinement
-  imports. So `run_fencing` has no P1 or P5 counterpart yet.
+  imports, so Lean cannot import them as theorems about the refinement's
+  model. `LockRefinement/Trusted.lean` states the two invariant clauses as
+  one axiom, `p1_p5_invariant`, about the reachable states of that model.
+  From it, `run_mutex` shows that when the Rust core judges its lease
+  valid no other client in the model does, `multiRun_mutex` that no two
+  cores of a multi-core run do at once, and `run_no_spurious_loss` and
+  `multiRun_no_spurious_loss` give P5. The axiom audit shows the axiom in
+  exactly those four theorems, and `scripts/check-refinement.sh` fails if
+  any other theorem comes to depend on it. It trusts cvc5, and that two
+  elaborations of the same model text give the same transition system.
 
 ## What is model-checked
 
@@ -862,8 +873,8 @@ produces a counterexample:
 - **The run theorems hold at any model time bound.** A run can have one
   core or several (`MultiRun`); the other clients are the model's. For P2, P3 and P4, the step
   from "reachable in the model" to "satisfies the property" is a theorem
-  (`run_fencing`, `run_owner_only`). For P1 and P5 it is not yet, since
-  their invariant is proved on a separate module.
+  (`run_fencing`, `run_owner_only`). For P1 and P5 it rests on the
+  trusted axiom `p1_p5_invariant` (`run_mutex`, `run_no_spurious_loss`).
 - **The clock argument is only partly proved.** `Config::hold` now calls
   `lock_core::hold_window`, which is proved to compute exactly the largest
   window satisfying spec 3.2's real-time inequality (millisecond rounding
@@ -908,7 +919,8 @@ classification against scripted fakes (see "What is tested").
 **Trusted.** DynamoDB and DSQL themselves (linearizable single-item
 operations, A5; serializable transactions, A6), the AWS SDK, the TLS stack,
 tokio, the OS monotonic clock, and the toolchain: rustc, Charon, Aeneas, Lean,
-Veil.
+Veil. For P1 and P5 along runs, also cvc5's answers on the P1 module and
+that module's identity with the refinement's (the axiom `p1_p5_invariant`).
 
 **Assumptions a deployment must meet** (spec section 4):
 
