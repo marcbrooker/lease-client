@@ -326,8 +326,8 @@ per simulated client:
   `valid` predicate, and P2, P3 and P5 by the ghost flags they are stated
   over (`fenceDecreased`, `resBad`, `lostWrongly`). The model checks and
   invariants establish these on the model's reachable states; here they are
-  checked on runs far longer than the model checker explores, including
-  P5, which has no proof at every size.
+  checked on runs far longer than the model checker explores, and against
+  the driver, which no proof covers.
 
 Two translations connect the run to the model. Model time is simulated time
 in milliseconds; a client's local time is that minus a fixed offset per

@@ -167,7 +167,10 @@ when a resolving read showed one (`recvHeartbeatResolve`).
   (`Models/LockClient/P1.lean`, `check-veil-invariants.py --p1`) with
   cvc5's answers trusted. Its clauses are guarded by `holdMax < waitMin`,
   `stampAtSend`, `waitFromReceive` and `resolveByWriter`, the settings the
-  Rust core uses. P5 has no inductive proof.
+  Rust core uses. The same module proves P5 with five more clauses,
+  guarded by `checkWriterOnConflict`: once a response shows the store no
+  longer holds the client's session or a write it tracks, the store does
+  not come to hold it again before the client acts on that response.
 - Time is discrete and `holdMax < waitMin` is strict for that reason.
 - The model's client is hand-written. `docs/refinement.md` proves the Rust
   core refines it, one step at a time and over whole runs, with a process

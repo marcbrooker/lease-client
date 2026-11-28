@@ -221,19 +221,17 @@ counter. That is a test of the hypotheses, not a proof of them.
   bounded by the theory's `maxTime`, which is arbitrary. P2 and P3 carry
   over to these runs as a theorem (`run_fencing`). P1 is proved at every
   size (`docs/veil-model.md`), but on a separate module and trusting cvc5,
-  so it does not carry over as a Lean theorem yet. P5 was model-checked on
-  a smaller instance (two clients, small bounds) only.
+  so it does not carry over as a Lean theorem yet. The same is true of P5.
 - **Environments the model cannot produce.** A run's environment is the
   model's, which keeps one timed-out write per client. A real network can
   deliver an older timed-out write after a newer one also timed out; the
   model monitor sees this in 22 of 600 simulated runs. The run theorems say
   nothing about such runs (`docs/veil-model.md`, "Limits").
 - **The protocol properties.** P2, P3 and P4 are proved for all sizes and along
-  every run of the core. P1 is proved for all sizes, trusting cvc5, on a
-  separate module. P5 comes from model checking two clients with bounded
-  time, versions and nonces (`docs/veil-model.md`). The chain to the Rust
-  code is therefore: proved refinement and proved fencing; an SMT-checked
-  invariant for mutual exclusion, not yet joined to the run theorem; and
+  every run of the core. P1 and P5 are proved for all sizes, trusting
+  cvc5, on a separate module (`docs/veil-model.md`). The chain to the Rust
+  code is therefore: proved refinement, fencing and P4; an SMT-checked
+  invariant for mutual exclusion and P5, not yet joined to the run theorem; and
   the assumptions above.
 
 ## Running it

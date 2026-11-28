@@ -611,21 +611,21 @@ transaction also writes the lock row (A6). Without that assumption exactly
 one verification condition fails: `fencedBegin` breaks the clause that no
 fenced snapshot stays open, as the model check of a fenced transaction that
 only reads the lock row predicts. The other design flags, `waitMin` and
-`holdMax` are left free, so P2 and P3 hold whichever way they are set,
+`holdMax` are left free, so P2, P3 and P4 hold whichever way they are set,
 timing assumptions included. The result keeps the model's shape: one
 outstanding request per client and one earlier `Unknown` write.
-`python3 scripts/check-veil-invariants.py` (about 4 minutes) checks the
+`python3 scripts/check-veil-invariants.py` (about 5 minutes) checks the
 invariant alone, for editing it.
 
 ## What is proved with an SMT solver
 
-**Mutual exclusion (P1) at every size** (`python3
-scripts/check-veil-invariants.py --p1`, about 25 minutes and 14 GiB). At
+**Mutual exclusion (P1) and no spurious loss (P5) at every size** (`python3
+scripts/check-veil-invariants.py --p1`, about 25 minutes and 9 GiB). At
 most one client holds a lease it judges valid, in every reachable state of
 the Veil model, for any number of clients and with no bound on time,
-versions or nonces. The P1 invariant adds 95 clauses to the 18 above
-(`INVARIANTS_P1` in `scripts/veil_spec.py`), and Veil shows all 2,736
-verification conditions hold.
+versions or nonces. The P1 invariant adds 95 clauses to the 25 above, and
+P5 five more (`INVARIANTS_P1` in `scripts/veil_spec.py`). Veil shows all
+3,024 verification conditions hold.
 
 The argument is one clause: a holder whose record is no longer the store's
 is at least `waitMin` past its lease start. With `holdMax < waitMin`, its
@@ -643,16 +643,24 @@ The P1 clauses are guarded by the assumptions the Rust core meets:
 - a resolved write dates the lease from its own send time.
 
 Because the clauses are guarded rather than assumed for the whole model,
-P2 and P3 still hold for every setting.
+P2, P3 and P4 still hold for every setting.
 
-This result is weaker than P2 and P3's in two ways:
-- **cvc5's answers are trusted.** Rebuilding Lean proofs for the 2,736
-  conditions did not finish within two hours (13.6 GiB).
-- **It is not yet connected to the run theorem.** It is proved on a
+P5 rests on the same clauses about nonces and responses, plus one argument
+per way a client concludes it lost: once a response shows the store no
+longer holds the client's session (a holder) or a write it tracks (an
+acquirer), the store does not come to hold it again before the client acts
+on the response. Its clauses are guarded by the one design flag it needs,
+`checkWriterOnConflict` (a client checks the record's writer on a
+conflict), which the Rust core implements; model-check run 7 shows the flag
+is needed.
+
+These results are weaker than P2, P3 and P4's in two ways:
+- **cvc5's answers are trusted.** Rebuilding Lean proofs for this module's
+  verification conditions (2,736 of them at the time) did not finish within
+  two hours (13.6 GiB).
+- **They are not yet connected to the run theorem.** They are proved on a
   separate module built from the same source, not the one the refinement
-  imports. So `run_fencing` has no P1 counterpart yet.
-
-P5 is not proved this way.
+  imports. So `run_fencing` has no P1 or P5 counterpart yet.
 
 ## What is model-checked
 
@@ -814,16 +822,15 @@ produces a counterexample:
 
 **Gaps in the formal chain.**
 
-- **Mutual exclusion (P1) is proved for all sizes, but trusting cvc5.**
-  Its 2,736 verification conditions are checked by cvc5 without Lean
-  proofs. P5 is model-checked only, on one small instance, whose version
-  bound excludes a heartbeat followed by a steal. P2 and P3 are proved for
-  all sizes with kernel-checked proofs.
+- **Mutual exclusion (P1) and P5 are proved for all sizes, but trusting cvc5.**
+  They are proved on one module, whose verification conditions cvc5 checks
+  without Lean proofs. P2, P3 and P4 are proved for all sizes with
+  kernel-checked proofs.
 - **The run theorem has one core in it.** The other clients in a run are
-  the model's. It holds at any model time bound. For P2 and P3, the step
+  the model's. It holds at any model time bound. For P2, P3 and P4, the step
   from "reachable in the model" to "satisfies the property" is a theorem
-  (`run_fencing`). For P1 it is not yet, since its invariant is proved on a
-  separate module, and for P5 it rests on model checking a smaller instance.
+  (`run_fencing`, `run_owner_only`). For P1 and P5 it is not yet, since
+  their invariant is proved on a separate module.
 - **The clock argument is only partly proved.** `Config::hold` now calls
   `lock_core::hold_window`, which is proved to compute exactly the largest
   window satisfying spec 3.2's real-time inequality (millisecond rounding

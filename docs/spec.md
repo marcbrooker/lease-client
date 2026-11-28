@@ -170,6 +170,11 @@ client still tracks. In particular a client must not discard a lock it holds
 because a retried write failed its condition against the client's own earlier
 write (see 3.4).
 
+Proved at every size by an inductive invariant whose verification
+conditions cvc5 checks without Lean proofs, on the same module as P1, for
+clients that check the record's writer on a conflict (as the Rust core
+does); model-checked on a small instance; not yet joined to the run theorem.
+
 Narrowed on 2026-11-24 (`docs/refinement.md`). The client knows the send time
 only of requests it still tracks: the current one and one earlier request
 whose outcome was `Unknown`. A write from an attempt it gave up on, from
@@ -466,9 +471,8 @@ The proofs do not cover, and the system trusts:
    bad choices, and each flag must produce a counterexample; that shows the
    model is sensitive enough to catch them. P2, P3 and P4 are also proved for
    every size with an inductive invariant (`scripts/veil_spec.py`, proofs
-   reconstructed for the Lean kernel), and P1 by a larger one whose
-   verification conditions cvc5 checks without Lean proofs; P5 is
-   model-checked only.
+   reconstructed for the Lean kernel), and P1 and P5 by a larger one whose
+   verification conditions cvc5 checks without Lean proofs.
 2. **Rust core, sans-IO** (`crates/lock-core`). A pure
    `step(cfg, me, state, event, now, nonce) -> (state, command)` per lock
    session. No async, no SDK, no clock reads, no `unsafe`.

@@ -10,11 +10,11 @@ faster way to see which clause fails for which action. Veil checks with
 cvc5 and reconstructs each proof for the Lean kernel (`veil.smt.trust
 false`), about 4 minutes.
 
---p1: P1 as well. It builds Models/LockClient/P1.lean, the same model with
-the P1 clauses added (scripts/veil_spec.py, INVARIANTS_P1). cvc5's answers
-are trusted, not reconstructed: reconstructing proofs for its 2,736
-verification conditions did not finish within two hours. About 25 minutes
-and 14 GiB.
+--p1: P1 and P5 as well. It builds Models/LockClient/P1.lean, the same
+model with the P1 and P5 clauses added (scripts/veil_spec.py,
+INVARIANTS_P1). cvc5's answers are trusted, not reconstructed:
+reconstructing proofs for its verification conditions (2,736 at the time)
+did not finish within two hours. About 25 minutes and 9 GiB.
 
   python3 scripts/check-veil-invariants.py [--p1] [--dry-run]
 

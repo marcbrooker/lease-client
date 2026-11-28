@@ -96,7 +96,7 @@ invariant [no_open_snapshot] ¬ fb C
 invariant [session_request_owner]
   rq C ≠ empty ∧ rqKind C ≠ acq ∧ sVer = rqExpect C → sOwner = C
 invariant [session_zombie_owner] zb C ∧ zbKind C ≠ acq ∧ sVer = zbExpect C → sOwner = C
-invariant [holder_owner] holds C ∧ sVer = myVer C → sOwner = C
+invariant [holder_record_owner] holds C ∧ sVer = myVer C → sOwner = C
 invariant [applied_owner] rq C = answered ∧ rsOk C ∧ sVer = rqExpect C + 1 → sOwner = C
 invariant [conflict_owner] rq C = answered ∧ ¬ rsOk C ∧ sVer = rsVer C → (rsMine C ↔ sOwner = C)
 invariant [read_owner] rd C = answered ∧ sVer = rdVer C → (rdMine C ↔ sOwner = C)
@@ -104,10 +104,11 @@ invariant [read_owner] rd C = answered ∧ sVer = rdVer C → (rdMine C ↔ sOwn
 
 KEEP_SAFETY = {"fence_monotonic", "fenced_ordered", "owner_only"}
 
-# The P1 module (`p1_text`) is the same model with these P1 clauses added. It
-# is checked with cvc5's answers trusted: rebuilding Lean proofs for its
-# 2,736 verification conditions did not finish in two hours (13.6 GiB), so
-# it is not yet part of the module the refinement imports.
+# The P1 module (`p1_text`) is the same model with these P1 and P5 clauses
+# added. It is checked with cvc5's answers trusted: rebuilding Lean proofs
+# for its verification conditions (2,736 at the time) did not finish in two
+# hours (13.6 GiB), so it is not yet part of the module the refinement
+# imports.
 
 # The assumptions P1 needs, each a design choice the Rust core makes or a
 # fact about its configuration: the hold window is shorter than the wait
@@ -288,6 +289,27 @@ invariant [read_own_gone_rq]
 invariant [read_own_gone_pend]
   P1OK → rd C = answered ∧ rdMine C ∧ ¬ rdRel C ∧ pendValid C ∧ rdWriter C = pendNonce C ∧
     ¬ (sOwner = C ∧ sFence = rdFence C ∧ ¬ sRel) → pendSend C + waitMin ≤ now
+
+-- P5 (no spurious loss), guarded by the one design flag it needs: a client
+-- checks the record's writer on a conflict. A client concludes it lost, or
+-- did not acquire, only from a response; these say the store has not come
+-- to hold a write the client knows since that response was taken.
+invariant [spurious_loss] checkWriterOnConflict → ¬ lostWrongly
+-- A conflict response shows a record newer than the one the write expected.
+invariant [conflict_newer] rq C = answered ∧ ¬ rsOk C → rqExpect C < rsVer C
+-- While an acquire's conflict is unread, a store record naming the client
+-- and written by a request it tracks is the one the response shows.
+invariant [acq_conflict_latest]
+  phase C = acquiring ∧ rq C = answered ∧ ¬ rsOk C ∧ sOwner = C ∧ ¬ sRel ∧
+    (sWriter = rqNonce C ∧ rqNonce C ≠ 0 ∨ pendValid C ∧ sWriter = pendNonce C) → sVer = rsVer C
+-- A holder's session, once a response shows it gone from the store, does
+-- not come back.
+invariant [hb_conflict_displaced]
+  phase C = holding ∧ rq C = answered ∧ ¬ rsOk C ∧ ¬ (rsMine C ∧ rsFence C = myFence C ∧ ¬ rsRel C) →
+    ¬ (sOwner = C ∧ sFence = myFence C ∧ ¬ sRel)
+invariant [hb_resolve_displaced]
+  phase C = holding ∧ rd C = answered ∧ ¬ (rdMine C ∧ rdFence C = myFence C ∧ ¬ rdRel C) →
+    ¬ (sOwner = C ∧ sFence = myFence C ∧ ¬ sRel)
 
 -- An acquisition aimed at the current record was sent a full wait after
 -- that record was written: after its holder's lease start, or after the send
