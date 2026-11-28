@@ -53,6 +53,23 @@ fn to_raw(v: &AttributeValue) -> Raw {
     }
 }
 
+/// The outcome of a `PutItem` that DynamoDB rejected with
+/// `ConditionalCheckFailedException`, given the record it returned
+/// (`ALL_OLD`; `None`: absent). `Conflict` promises the condition failed, and
+/// the refinement assumes it of every conflict (its hypothesis `E`). A
+/// returned record that still satisfies the condition contradicts the
+/// rejection; it is reported as `Unknown`, which is always safe, rather than
+/// trusted. The test is `lock_core::condition_holds`, proved in Lean.
+fn condition_failed(expect: Option<u64>, cur: Option<StoredRecord>) -> CasOutcome {
+    if lock_core::condition_holds(expect, cur.as_ref().map(|c| c.record)) {
+        CasOutcome::Unknown(
+            "DynamoDB reported a failed condition, but the record it returned satisfies it".into(),
+        )
+    } else {
+        CasOutcome::Conflict(cur)
+    }
+}
+
 fn from_raw(r: Raw) -> AttributeValue {
     match r {
         Raw::Num(s) => AttributeValue::N(s),
@@ -245,9 +262,9 @@ impl Store for DynamoStore {
             Ok(_) => CasOutcome::Ok,
             Err(SdkError::ServiceError(se)) => match se.err() {
                 PutItemError::ConditionalCheckFailedException(c) => match c.item() {
-                    None => CasOutcome::Conflict(None),
+                    None => condition_failed(expect, None),
                     Some(item) => match Self::decode(item) {
-                        Ok(r) => CasOutcome::Conflict(Some(r)),
+                        Ok(r) => condition_failed(expect, Some(r)),
                         Err(StoreError::Fatal(e)) | Err(StoreError::Transient(e)) => {
                             CasOutcome::Fatal(e)
                         }
@@ -263,5 +280,46 @@ impl Store for DynamoStore {
             Err(SdkError::ConstructionFailure(e)) => CasOutcome::Fatal(format!("{e:?}")),
             Err(e) => CasOutcome::Unknown(format!("{e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(version: u64) -> StoredRecord {
+        StoredRecord {
+            record: crate::Record {
+                owner: 1,
+                fence: 1,
+                version,
+                released: false,
+                writer: 5,
+            },
+            lease_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn a_rejected_write_is_a_conflict_only_if_the_returned_record_fails_the_condition() {
+        // The record moved on, exists when absence was expected, or is gone.
+        assert_eq!(
+            condition_failed(Some(3), Some(rec(4))),
+            CasOutcome::Conflict(Some(rec(4)))
+        );
+        assert_eq!(
+            condition_failed(None, Some(rec(1))),
+            CasOutcome::Conflict(Some(rec(1)))
+        );
+        assert_eq!(condition_failed(Some(3), None), CasOutcome::Conflict(None));
+        // A rejection the returned record contradicts is not trusted.
+        assert!(matches!(
+            condition_failed(Some(3), Some(rec(3))),
+            CasOutcome::Unknown(_)
+        ));
+        assert!(matches!(
+            condition_failed(None, None),
+            CasOutcome::Unknown(_)
+        ));
     }
 }

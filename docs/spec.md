@@ -105,10 +105,11 @@ DSQL serialization failures (`40001`) and DynamoDB
 definite failures, not `Unknown`. A definite failure is reported as `Conflict`
 only if the condition itself failed. If a DSQL `cas` statement fails (with
 `40001` or another server error) while the re-read record still matches the
-expected version, `cas` reports `Unknown`. A `Conflict` must mean the
-condition failed: the refinement assumes it of every `CasConflict` (its
-hypothesis `E`). The choice is
-`lock_core::condition_holds`, proved in Lean (`condition_holds_spec`).
+expected version, `cas` reports `Unknown`. So does a DynamoDB `PutItem`
+rejected for its condition whose `ALL_OLD` record satisfies the condition.
+A `Conflict` must mean the condition failed: the refinement assumes it of
+every `CasConflict` (its hypothesis `E`). Both adapters make the choice
+with `lock_core::condition_holds`, proved in Lean (`condition_holds_spec`).
 
 ## 2. Properties
 

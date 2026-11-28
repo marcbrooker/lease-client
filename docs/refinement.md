@@ -187,9 +187,10 @@ outside the core.
   `Unknown`, after a write that did not apply, with
   `lock_core::condition_holds`, which is proved to be false exactly when the
   re-read record is not at the expected version (`condition_holds_spec`).
-  DynamoDB reports `Conflict` only for a failed condition, as the service
-  itself decides. Reading the record and classifying the error are tested,
-  not proved.
+  The DynamoDB adapter applies the same test to the record DynamoDB returns
+  with a failed condition, and reports `Unknown` if that record satisfies
+  the condition after all. Reading the record and classifying the error are
+  tested, not proved.
 - **Clock.** The core's `now` equals the model's real time. The hold window
   is proved to satisfy spec 3.2's inequality, millisecond rounding included
   (`hold_window_spec`), and to be below the lease (`holdSafe_lt_lease`), the

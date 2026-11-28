@@ -539,9 +539,11 @@ Separately:
 - **Lease validity.** `is_valid` is true only within `hold` of the lease
   start.
 - **A conflict means the condition failed** (`condition_holds_spec`). After
-  a DSQL write that did not apply, the adapter reports `Conflict` only if
-  `lock_core::condition_holds` is false, which is exactly when the re-read
-  record is not at the expected version. Otherwise it reports `Unknown`.
+  a DSQL write that did not apply, or a DynamoDB write rejected for its
+  condition, the adapter reports `Conflict` only if
+  `lock_core::condition_holds` is false for the record it read back (DSQL)
+  or was given (DynamoDB's `ALL_OLD`), which is exactly when that record is
+  not at the expected version. Otherwise it reports `Unknown`.
   This is the part of the refinement's event hypothesis `E` that the
   adapter decides; reading the record and classifying the error are
   tested.
