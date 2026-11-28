@@ -7,6 +7,8 @@ import LockCore.Proofs
 
 #print axioms LockCore.step_spec
 #print axioms LockCore.step_release_spec
+#print axioms LockCore.step_sleep_polls
+#print axioms LockCore.waiting_wake_polls
 #print axioms LockCore.hold_window_spec
 #print axioms LockCore.holdSafe_lt_lease
 #print axioms LockCore.decide_spec

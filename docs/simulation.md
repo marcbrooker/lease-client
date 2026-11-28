@@ -204,7 +204,16 @@ the model monitor catches it (`pending-from-latest`, below).
 The P9 oracle catches the bug fixed for unveil acquire-unknown-resolution-bug5:
 with waiters polling only once per lease, a takeover after a holder crash
 takes 1.92 s at seed 153, over that seed's bound (`no-poll` in
-`sim_mutants.py`).
+`sim_mutants.py`). The core's half of this is now also proved
+(`step_sleep_polls` and `waiting_wake_polls`). `no-poll` breaks the driver's
+half instead, by setting `poll` to the lease, which no proof covers, so the
+simulation remains the only check on it.
+
+The proofs were checked once against the opposite mutant, by hand rather
+than by a script: a core whose `wake_at` returns the lease's end, extracted
+with Aeneas. The strengthened `wake_at_spec` no longer holds, and with that
+lemma cut back to the deadline bound alone, `decide_sleep_spec` (on which
+`step_sleep_polls` rests) is left with the goal `w ≤ now + poll`.
 
 A driver bug the proofs cannot see is caught. With the hold window set too
 large, the nominal scenario (200 seeds) reports P1 violations. Each oracle

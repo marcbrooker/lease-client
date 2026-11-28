@@ -261,24 +261,28 @@ theorem holdSafe_lt_lease {L P r h : Nat} (hs : HoldSafe L P r h) : h < L := by
 
 /-! ## `decide`: the waiter's choice -/
 
-/-- A waiter's wake-up time is never past its deadline (P8). -/
+/-- A waiter's wake-up time is never past its deadline (P8), and never more
+than one poll interval away (P9's poll cadence). -/
 @[progress]
 theorem wake_at_spec (cfg : Config) (obs : Observation) (deadline now : Std.U64) :
-    wake_at cfg obs deadline now ⦃ w => w.val ≤ deadline.val ⦄ := by
+    wake_at cfg obs deadline now ⦃ w =>
+      w.val ≤ deadline.val ∧ w.val ≤ now.val + cfg.poll.val ⦄ := by
   -- The lease's end is at most the deadline; a poll wakes before it.
   have tail : ∀ e : Std.U64, e.val ≤ deadline.val →
       (if now ≤ e then do
           let i ← e - now
           if i > cfg.poll then now + cfg.poll else ok e
-        else ok e) ⦃ w => w.val ≤ deadline.val ⦄ := by
+        else ok e) ⦃ w => w.val ≤ deadline.val ∧ w.val ≤ now.val + cfg.poll.val ⦄ := by
     intro e he
     split
     · progress as ⟨k, hk⟩
       split
       · progress as ⟨w, hw⟩
-        scalar_tac
-      · simpa using he
-    · simpa using he
+        constructor <;> scalar_tac
+      · simp only [WP.spec_ok]
+        constructor <;> scalar_tac
+    · simp only [WP.spec_ok]
+      constructor <;> scalar_tac
   unfold wake_at
   split
   · progress as ⟨i, hi⟩
@@ -313,6 +317,24 @@ theorem decide_spec (cfg : Config) (me deadline : Std.U64) (obs : Observation)
       · simp_all [DeadlineOk, WriteOk, State.deadline?, State.sentTimes, State.leaseStart?, State.holderSide]
     · progress as ⟨w, hw⟩
       simp_all [DeadlineOk, WriteOk, State.deadline?, State.sentTimes, State.leaseStart?, State.holderSide]
+
+/-- A command sets a timer no more than one poll interval past `now`. -/
+def SleepPolls (cfg : Config) (now : Std.U64) (c : Command) : Prop :=
+  ∀ t, c = .SleepUntil t → t.val ≤ now.val + cfg.poll.val
+
+/-- A waiter that sleeps wakes within one poll interval (P9's poll cadence). -/
+theorem decide_sleep_spec (cfg : Config) (me deadline : Std.U64) (obs : Observation)
+    (pending : Option Sent) (now nonce : Std.U64) :
+    decide cfg me deadline obs pending now nonce ⦃ res => SleepPolls cfg now res.2 ⦄ := by
+  unfold decide
+  split
+  · simp [SleepPolls]
+  · progress as ⟨b, hb⟩
+    split
+    · progress as ⟨o, ho⟩
+      split <;> simp [SleepPolls]
+    · progress as ⟨w, hw⟩
+      simp_all [SleepPolls]
 
 /-- If a write of this attempt produced the record, the lease start is that
 write's send time (spec 3.4). -/
@@ -684,6 +706,50 @@ theorem step_spec (cfg : Config) (me : Std.U64) (s : State) (ev : Event)
   | RenewResolving f v l cur p r => exact step_renew_resolving cfg me f v l cur p r ev now nonce
   | Releasing =>
     cases ev <;> simp [step, step_holder, Post, DeadlineOk, WriteOk, State.sentTimes, State.leaseStart?, State.holderSide]
+
+/-! ### Poll cadence -/
+
+/-- A holder step that keeps the lock or releases it sets no timer. -/
+theorem sleepPolls_of_held {cfg : Config} {now me f v l nonce : Std.U64} {p : Option Sent}
+    {res : State × Command} (h : HeldRes me f v l p nonce res) : SleepPolls cfg now res.2 := by
+  rcases h with rfl | ⟨i, hi, rfl⟩ <;> simp [SleepPolls]
+
+/-- P9's poll cadence, per step: whatever the state and event, a timer the
+core sets fires no more than one poll interval after `now`. Only `decide`
+sets timers; the holder side never does. -/
+theorem step_sleep_polls (cfg : Config) (me : Std.U64) (s : State) (ev : Event)
+    (now nonce : Std.U64) :
+    step cfg me s ev now nonce ⦃ res => SleepPolls cfg now res.2 ⦄ := by
+  cases s <;> cases ev <;> simp only [step, step_holder, read, hold, abandon, session_write]
+  all_goals
+    repeat' (first
+      | (simp [SleepPolls]; done)
+      | exact succ_le_max ‹_›
+      | with_reducible exact decide_sleep_spec _ _ _ _ _ _ _
+      | progress with is_valid_spec as ⟨_, _⟩
+      | (progress as ⟨_, h⟩; try exact sleepPolls_of_held h)
+      | split)
+
+/-- A waiter woken before its deadline, whose lock is neither released nor
+past its lease, reads the record again: each wake is a poll. With
+`step_sleep_polls`, a waiter reads at least once per poll interval for as
+long as the driver delivers its wake-ups on time. -/
+theorem waiting_wake_polls (cfg : Config) (me d : Std.U64) (obs : Observation)
+    (pending : Option Sent) (now nonce : Std.U64)
+    (hrel : obs.released = false)
+    (hlease : ¬ (obs.at.val ≤ now.val ∧ cfg.lease.val ≤ now.val - obs.at.val))
+    (hd : now.val ≤ d.val) :
+    step cfg me (.Waiting d obs pending) .Wake now nonce ⦃ res =>
+      res = (.Reading d (some obs) pending, .Read) ⦄ := by
+  simp only [step, read]
+  progress as ⟨b, hb⟩
+  have hb' : b = false := by
+    cases b
+    · rfl
+    · exact absurd ((hb.mp rfl).resolve_left (by simp [hrel])) hlease
+  subst hb'
+  have hnd : ¬ now > d := by scalar_tac
+  simp [hnd]
 
 /-! ### Release while a heartbeat is outstanding -/
 

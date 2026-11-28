@@ -220,7 +220,7 @@ limit that is 1 ms for a 2 s timeout; with chrony's default `maxslewrate` of
 83,333 ppm it is 182 ms. `max_clock_rate_error_ppm` is the configured bound
 on ρ (`Config`).
 
-### P9. Holder-crash progress (bounded liveness) — T
+### P9. Holder-crash progress (bounded liveness) — A (poll cadence, per step), T
 
 If the holder crashes and a single waiter keeps trying, the waiter acquires
 the lock within `lease * (1+ρ)/(1-ρ) + poll_interval + 2 * rpc_timeout` of
@@ -229,6 +229,17 @@ a bounded-time property so that it is a safety property and can be checked
 without fairness. The client polls once per `heartbeat_period`, so that is its
 `poll_interval`; `a_waiter_takes_over_within_p9_after_a_holder_crash` tests
 the bound for a holder that heartbeats and then crashes.
+
+The bound depends on the waiter polling at least once per `poll_interval`:
+without the poll, a waiter that read the record before the holder's last
+heartbeat writes at that lease's end with a stale expected version,
+conflicts, and waits out a second lease. The core's part of this is proved
+per step. `step_sleep_polls` shows that every timer the core sets fires no
+more than `poll` after `now`, and `waiting_wake_polls` shows that a waiter
+woken before its deadline, whose lock is neither released nor past its
+lease, issues a read. The time bound itself, the driver setting `poll` to
+the heartbeat period, and the driver waking the core on time are tested,
+not proved.
 
 ### P10. Encoding round-trips and fails closed — K, T
 

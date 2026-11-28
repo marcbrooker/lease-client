@@ -518,6 +518,13 @@ Separately:
   free, or when the version it saw has been unchanged for a full lease,
   measured from when the read response arrived. It never sleeps past its
   deadline, including between polls (`wake_at_spec`).
+- **Poll cadence (P9, per step).** A timer the core sets fires no more
+  than `poll` after `now`, from every state (`step_sleep_polls`). A waiter
+  woken before its deadline, whose lock is neither released nor past its
+  lease, reads the record again (`waiting_wake_polls`). Together: while the
+  driver delivers wake-ups on time, a waiter reads at least once per poll
+  interval. The driver chooses `poll` (the heartbeat period) and honours the
+  timer; those parts, and P9's time bound, are tested, not proved.
 - **Lease validity.** `is_valid` is true only within `hold` of the lease
   start.
 - **The hold window** (`hold_window_spec`). `lock_core::hold_window`, which
@@ -853,7 +860,8 @@ Veil.
   itself reject writes carrying an old fence.
 
 **Not modelled or not checked.** P9 (progress after a holder crash) is
-tested only. Behaviour is known to be conservative in one case: a write the
+tested only, apart from the core's poll cadence, which is proved per step.
+Behaviour is known to be conservative in one case: a write the
 client has forgotten (an abandoned attempt, or a pre-crash request) can land.
 An acquiring client then waits one lease and retakes the lock from itself
 (narrowed P5). A holder keeps the lock.

@@ -42,7 +42,8 @@ not mechanised.
 P4 holds by construction: the hb and rel writes are conditional on the version
 the holder last wrote. P6 and P7 appear as design flags (below). P8 belongs to
 the Rust core: the Aeneas proofs show it per step (README, "What is
-proved"). P9 and P10 are not modelled; the simulation tests P9.
+proved"). P9 and P10 are not modelled. The simulation tests P9, and the
+Aeneas proofs show the core's part of it, the poll cadence, per step.
 
 ## Results
 
