@@ -233,7 +233,7 @@ limit that is 1 ms for a 2 s timeout; with chrony's default `maxslewrate` of
 83,333 ppm it is 182 ms. `max_clock_rate_error_ppm` is the configured bound
 on ρ (`Config`).
 
-### P9. Holder-crash progress (bounded liveness) — A (poll cadence, per step), T
+### P9. Holder-crash progress (bounded liveness) — A (one waiter, local time), T
 
 If the holder crashes and a single waiter keeps trying, the waiter acquires
 the lock within `lease * (1+ρ)/(1-ρ) + poll_interval + 2 * rpc_timeout` of
@@ -251,9 +251,31 @@ per step. `step_sleep_polls` shows that every timer the core sets fires no
 more than `poll` after `now`, and `waiting_wake_polls` shows that a waiter
 woken before its deadline, whose lock is neither released nor past its
 lease, issues a read. `config_spec` shows that the core's `poll` is the
-heartbeat period in whole milliseconds (at least 1). The time bound itself,
-the driver's conversion of its `Duration`s to milliseconds, and the driver
-waking the core on time are tested, not proved.
+heartbeat period in whole milliseconds (at least 1).
+
+The takeover itself is proved for one waiter, in the core's local
+milliseconds (`verification/aeneas/LockCore/Takeover.lean`). Suppose the
+record stops changing (its holder crashed), every read is answered with it
+within `rpc` of being sent, a write expecting its version succeeds within
+`rpc`, and timers fire on time. Then a waiter that observed the record at
+`t` acquires the lock by `t + lease + 2 * rpc`, within a bounded number of
+events (`takeover_path`), and the first read after the crash that returns
+the record gets it there (`takeover_entry`). The `2 * rpc` covers a read
+sent just before the lease ends and answered after it, then the write.
+
+That is measured from the waiter's observation, not from the crash. The
+first read that returns the final record is sent up to `poll` after the
+crash (up to `poll + rpc` if a read was in flight then, answered with the
+record from before the holder's last heartbeat) and answered up to `rpc`
+later. Composing gives up to `lease + poll + 3 * rpc` of local time after
+the crash (`lease + poll + 4 * rpc` with a read in flight), which is one or
+two `rpc_timeout`s more than the bound stated above. The simulation's crash
+scenario has every answer well inside `rpc_timeout`, so it does not reach
+that case. The stated bound has not been revised.
+
+The driver's conversion of its `Duration`s to milliseconds, the driver
+answering within `rpc_timeout` and waking the core on time, and the step
+from local to real time are tested, not proved.
 
 ### P10. Encoding round-trips and fails closed — K, T
 

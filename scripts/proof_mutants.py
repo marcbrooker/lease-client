@@ -144,6 +144,14 @@ MUTANTS = [
         ["wake_at_spec"],
     ),
     Mutant(
+        "write-after-lease",
+        "a waiter writes only once the lease is strictly exceeded, a millisecond late (P9)",
+        "aeneas", CORE,
+        "    obs.released || (now >= obs.at && now - obs.at >= cfg.lease)",
+        "    obs.released || (now >= obs.at && now - obs.at > cfg.lease)",
+        ["may_write_spec", "wake_frozen", "takeover_step"],
+    ),
+    Mutant(
         "config-poll",
         "the core is configured to poll once per lease (P9, the no-poll simulation mutant)",
         "aeneas", CORE,

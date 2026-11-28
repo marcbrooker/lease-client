@@ -47,7 +47,8 @@ apply is by the client the store names, at its fence: those writes are
 conditional on the version the holder last wrote. P6 and P7 appear as design flags (below). P8 belongs to
 the Rust core: the Aeneas proofs show it per step (README, "What is
 proved"). P9 and P10 are not modelled. The simulation tests P9, and the
-Aeneas proofs show the core's part of it, the poll cadence, per step.
+Aeneas proofs show the core's part of it for one waiter
+(`LockCore/Takeover.lean`).
 
 ## Results
 

@@ -524,8 +524,16 @@ Separately:
   woken before its deadline, whose lock is neither released nor past its
   lease, reads the record again (`waiting_wake_polls`). Together: while the
   driver delivers wake-ups on time, a waiter reads at least once per poll
-  interval. The driver honours the timer; that, and P9's time bound, are
-  tested, not proved.
+  interval. The driver honours the timer; that is tested, not proved.
+- **Takeover from a crashed holder (P9, one waiter)** (`LockCore/Takeover.lean`).
+  If the record stops changing, reads are answered with it within `rpc`,
+  a write expecting its version succeeds within `rpc`, and timers fire on
+  time, a waiter that observed the record at `t` acquires the lock by
+  `t + lease + 2 * rpc` of its local time, within a bounded number of
+  events (`takeover_path`). The first read after the crash that returns
+  the record gets it there (`takeover_entry`). Measured from the crash,
+  this composes to more than spec P9's stated bound in the worst case; see
+  the spec.
 - **The core's configuration** (`config_spec`). `lock_core::config`, which
   `Config::core` uses, keeps the lease it is given, takes the hold window
   from `hold_window` (so it is below the lease), and sets the poll interval
@@ -597,6 +605,8 @@ to fail:
 | `ignore-release` | drop a `Release` while a heartbeat is unresolved | `step_release_spec` |
 | `wake-at-lease-end` | sleep to the lease's end instead of polling | `wake_at_spec` |
 | `config-poll` | configure the poll interval as the lease | `config_spec` |
+| `write-after-lease` | write a millisecond after the lease ends, not at its end | `may_write_spec` |
+| `heartbeat-fits-no-rate` | drop the clock rate error from the heartbeat rule | `heartbeat_fits_spec` |
 | `condition-never-holds` | report every write that did not apply as `Conflict` | `condition_holds_spec` |
 | `heartbeat-wrong-fence` | send a heartbeat with another session's fence (Veil model) | `owner_only`, model check 1 |
 
@@ -908,7 +918,7 @@ Veil.
   itself reject writes carrying an old fence.
 
 **Not modelled or not checked.** P9 (progress after a holder crash) is
-tested only, apart from the core's poll cadence, which is proved per step.
+proved for one waiter's core in local time, and tested end to end.
 Behaviour is known to be conservative in one case: a write the
 client has forgotten (an abandoned attempt, or a pre-crash request) can land.
 An acquiring client then waits one lease and retakes the lock from itself
