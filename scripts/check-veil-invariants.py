@@ -12,9 +12,10 @@ false`), about 4 minutes.
 
 --p1: P1 and P5 as well. It builds Models/LockClient/P1.lean, the same
 model with the P1 and P5 clauses added (scripts/veil_spec.py,
-INVARIANTS_P1). cvc5's answers are trusted, not reconstructed:
-reconstructing proofs for its verification conditions (2,736 at the time)
-did not finish within two hours. About 25 minutes and 9 GiB.
+INVARIANTS_P1). cvc5's answers are trusted, not reconstructed. This is a
+check for editing the clauses: the proof the refinement uses is the Lean
+proof of the same clauses in verification/refinement/LockRefinement/P1
+(scripts/check-refinement.sh). About 25 minutes and 9 GiB.
 
   python3 scripts/check-veil-invariants.py [--p1] [--dry-run]
 
@@ -41,7 +42,7 @@ BUILD = Path(os.environ.get("UNVEIL_SKILL", Path.home() / ".kiro/skills/unveil")
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="print the derived module and stop")
-    ap.add_argument("--p1", action="store_true", help="check the P1 invariant too (SMT-trusted)")
+    ap.add_argument("--p1", action="store_true", help="check the P1 invariant too, with cvc5 trusted (the Lean proof is in the refinement)")
     a = ap.parse_args()
     module = "P1" if a.p1 else "Spec"
     derived = spec_text(SRC.read_text(), p1=a.p1)

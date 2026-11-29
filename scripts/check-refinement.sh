@@ -17,6 +17,11 @@ WS="$ROOT/target/veil"
 python3 "$ROOT/scripts/veil_spec.py" "$ROOT/verification/veil/LockClient/Protocol.lean" \
   "$WS/Models/LockClient/Spec.lean"
 
+# The P1 and P5 clauses the Lean proof states must be the ones in
+# scripts/veil_spec.py.
+python3 "$ROOT/scripts/p1_lean.py" --check \
+  || { print -u2 "LockRefinement/P1/Defs.lean is out of date: run scripts/p1_lean.py"; exit 1; }
+
 LOG="$ROOT/target/refinement-build.log"
 cd "$WS"
 PATH="$HOME/.elan/bin:$PATH" LEAN_NUM_THREADS=${REFINE_THREADS:-8} lake build LockRefinement > "$LOG" 2>&1 \
@@ -26,16 +31,20 @@ if grep -q "sorryAx" "$LOG"; then
   print -u2 "a refinement theorem depends on sorry"
   exit 1
 fi
-# The cvc5-checked P1 and P5 invariant is an axiom (Trusted.lean); only the
-# theorems that state they trust it may use it.
-trusted="'LockRefinement\.(run_mutex|run_no_spurious_loss|multiRun_mutex|multiRun_no_spurious_loss)'"
-# Lean wraps long axiom lists; join each one back onto its line first.
+# Every audited theorem may use Lean's standard three axioms and nothing
+# else; in particular P1 and P5 (LockRefinement/P1) trust no solver. Lean wraps long axiom lists; join each one back onto its line first.
 audit=$(awk '/depends on axioms/ { if (b != "") print b; b = $0; next }
              /^ / && b != "" { b = b $0; next }
              { if (b != "") print b; b = "" }
              END { if (b != "") print b }' "$LOG")
-if print -r -- "$audit" | grep "p1_p5_invariant" | grep -vqE "$trusted"; then
-  print -u2 "a refinement theorem outside Trusted.lean depends on p1_p5_invariant"
+if [[ -z "$audit" ]]; then
+  print -u2 "no axiom audit in the build log"
   exit 1
 fi
-print "refinement proofs checked; no sorry."
+extra=$(print -r -- "$audit" | sed -E 's/.*depends on axioms: \[//; s/\].*//' | tr ',' '\n' |
+  sed -E 's/^ +//; s/ +$//' | grep -vxE 'propext|Classical\.choice|Quot\.sound' || true)
+if [[ -n "$extra" ]]; then
+  print -u2 "a refinement theorem depends on a non-standard axiom: ${extra//$'\n'/, }"
+  exit 1
+fi
+print "refinement proofs checked; no sorry, standard axioms only."

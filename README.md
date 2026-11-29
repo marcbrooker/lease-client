@@ -483,9 +483,8 @@ turns their results into events.
 
 These results are checked by the Lean kernel. No theorem depends on `sorry`.
 The only axioms are Lean's standard three (`propext`, `Classical.choice`,
-`Quot.sound`). The audits print this on every build. (The four run theorems
-for P1 and P5 also use a trusted axiom for the SMT-checked result; they are
-under "What is proved with an SMT solver".) Each result is about
+`Quot.sound`). The audits print this on every build, and
+`scripts/check-refinement.sh` fails on any other axiom. Each result is about
 the Lean that Aeneas generates from the Rust source, not a hand-written
 model of it. A script regenerates that Lean and requires a byte-for-byte
 match with the checked-in copy.
@@ -652,15 +651,16 @@ outstanding request per client and one earlier `Unknown` write.
 `python3 scripts/check-veil-invariants.py` (about 5 minutes) checks the
 invariant alone, for editing it.
 
-## What is proved with an SMT solver
+## Mutual exclusion and no spurious loss
 
-**Mutual exclusion (P1) and no spurious loss (P5) at every size** (`python3
-scripts/check-veil-invariants.py --p1`, about 25 minutes and 9 GiB). At
+**Mutual exclusion (P1) and no spurious loss (P5) at every size**
+(`verification/refinement`, `LockRefinement/P1/`). At
 most one client holds a lease it judges valid, in every reachable state of
 the Veil model, for any number of clients and with no bound on time,
 versions or nonces. The P1 invariant adds 95 clauses to the 25 above, and
-P5 five more (`INVARIANTS_P1` in `scripts/veil_spec.py`). Veil shows all
-3,024 verification conditions hold.
+P5 five more (`INVARIANTS_P1` in `scripts/veil_spec.py`). The proof is in
+Lean, kernel-checked, about the transition system the refinement uses, so
+no solver is trusted (below).
 
 The argument is one clause: a holder whose record is no longer the store's
 is at least `waitMin` past its lease start. With `holdMax < waitMin`, its
@@ -689,22 +689,37 @@ on the response. Its clauses are guarded by the one design flag it needs,
 conflict), which the Rust core implements; model-check run 7 shows the flag
 is needed.
 
-These results are weaker than P2, P3 and P4's in two ways:
-- **cvc5's answers are trusted.** Rebuilding Lean proofs for this module's
-  verification conditions (2,736 of them at the time) did not finish within
-  two hours (13.6 GiB).
-- **They reach the run theorems through an axiom.** They are proved on a
-  separate module built from the same source, not the one the refinement
-  imports, so Lean cannot import them as theorems about the refinement's
-  model. `LockRefinement/Trusted.lean` states the two invariant clauses as
-  one axiom, `p1_p5_invariant`, about the reachable states of that model.
-  From it, `run_mutex` shows that when the Rust core judges its lease
-  valid no other client in the model does, `multiRun_mutex` that no two
-  cores of a multi-core run do at once, and `run_no_spurious_loss` and
-  `multiRun_no_spurious_loss` give P5. The axiom audit shows the axiom in
-  exactly those four theorems, and `scripts/check-refinement.sh` fails if
-  any other theorem comes to depend on it. It trusts cvc5, and that two
-  elaborations of the same model text give the same transition system.
+**How it is proved.** `scripts/p1_lean.py` translates the clauses, with
+their names, into the Lean structure `P1Inv` (`LockRefinement/P1/Defs.lean`).
+`reachable_p1` shows by induction over `Sys` that `P1Inv` holds in every
+reachable state, using the P2 to P4 invariant of the same state
+(`reachable_inv`). Each action has its own file in `LockRefinement/P1/Steps/`.
+Its proof inverts the transition into one goal per branch and clause, closes
+the clauses the action leaves alone with the old clause, and closes the rest
+with `p1_auto` (`LockRefinement/P1/Tactics.lean`). That tactic gives the
+goal's own old clause plus clauses relevant to it, then splits and finishes
+with `simp_all` and `omega`, or with `grind`. Clause hints in each file name
+the extra clauses a goal needs, and a few facts that need an argument are
+proved by hand in `LockRefinement/P1/Lemmas.lean`. A recorded `plan` in each
+file says which of the tactic's passes closes each goal, so a build replays
+only that pass. `mutex` is not carried by the induction; `mutex_of_inv`
+derives it from `lease_gone`.
+
+`p1_p5_invariant` (`LockRefinement/Mutex.lean`) states the two clauses the
+run theorems need. From it, `run_mutex` shows that when the Rust core judges
+its lease valid no other client in the model does, `multiRun_mutex` that no
+two cores of a multi-core run do at once, and `run_no_spurious_loss` and
+`multiRun_no_spurious_loss` give P5.
+
+The proof is the slow part of the refinement build: on a 64-core host the
+whole build took 1 hour 47 minutes and 5 GiB, almost all of it
+`Steps/ApplyZombie.lean`; the other step files took at most 15 minutes each,
+in parallel. After a change to the
+model or the clauses, remove the stale `plan` and set `p1.record` to record
+a new one (a goal marked `*` in a plan tries every pass).
+`python3 scripts/check-veil-invariants.py --p1` still checks the same
+clauses with cvc5, which is faster for finding which clause fails while
+editing them.
 
 ## What is model-checked
 
@@ -866,15 +881,10 @@ produces a counterexample:
 
 **Gaps in the formal chain.**
 
-- **Mutual exclusion (P1) and P5 are proved for all sizes, but trusting cvc5.**
-  They are proved on one module, whose verification conditions cvc5 checks
-  without Lean proofs. P2, P3 and P4 are proved for all sizes with
-  kernel-checked proofs.
 - **The run theorems hold at any model time bound.** A run can have one
   core or several (`MultiRun`); the other clients are the model's. For P2, P3 and P4, the step
   from "reachable in the model" to "satisfies the property" is a theorem
-  (`run_fencing`, `run_owner_only`). For P1 and P5 it rests on the
-  trusted axiom `p1_p5_invariant` (`run_mutex`, `run_no_spurious_loss`).
+  (`run_fencing`, `run_owner_only`, `run_mutex`, `run_no_spurious_loss`).
 - **The clock argument is only partly proved.** `Config::hold` now calls
   `lock_core::hold_window`, which is proved to compute exactly the largest
   window satisfying spec 3.2's real-time inequality (millisecond rounding
@@ -919,8 +929,7 @@ classification against scripted fakes (see "What is tested").
 **Trusted.** DynamoDB and DSQL themselves (linearizable single-item
 operations, A5; serializable transactions, A6), the AWS SDK, the TLS stack,
 tokio, the OS monotonic clock, and the toolchain: rustc, Charon, Aeneas, Lean,
-Veil. For P1 and P5 along runs, also cvc5's answers on the P1 module and
-that module's identity with the refinement's (the axiom `p1_p5_invariant`).
+Veil.
 
 **Assumptions a deployment must meet** (spec section 4):
 

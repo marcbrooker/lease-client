@@ -104,11 +104,12 @@ invariant [read_owner] rd C = answered ∧ sVer = rdVer C → (rdMine C ↔ sOwn
 
 KEEP_SAFETY = {"fence_monotonic", "fenced_ordered", "owner_only"}
 
-# The P1 module (`p1_text`) is the same model with these P1 and P5 clauses
-# added. It is checked with cvc5's answers trusted: rebuilding Lean proofs
-# for its verification conditions (2,736 at the time) did not finish in two
-# hours (13.6 GiB), so it is not yet part of the module the refinement
-# imports.
+# The P1 module (`spec_text(p1=True)`) is the same model with these P1 and
+# P5 clauses added, checked with cvc5's answers trusted, as a quick check
+# while editing them. The proof the refinement uses is in Lean:
+# scripts/p1_lean.py translates these clauses into
+# verification/refinement/LockRefinement/P1/Defs.lean, and LockRefinement/P1
+# proves them by hand. Keep the two in step (`p1_lean.py --check`).
 
 # The assumptions P1 needs, each a design choice the Rust core makes or a
 # fact about its configuration: the hold window is shorter than the wait

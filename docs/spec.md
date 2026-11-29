@@ -123,11 +123,10 @@ refinement proof (`docs/refinement.md`) connects V to the Rust core.
 ### P1. Mutual exclusion (timing-dependent) — V, T
 
 At any real time, at most one client believes it holds a given lock *and*
-judges its lease valid. Proved at every size by an inductive invariant
-whose verification conditions cvc5 checks without Lean proofs, and
-model-checked on a small instance. It reaches every run of the Rust core,
-one core or several, through an audited axiom stating that invariant
-(`run_mutex`, `multiRun_mutex`, `docs/refinement.md`).
+judges its lease valid. Proved at every size by an inductive invariant,
+in Lean with kernel-checked proofs (`reachable_p1`), and model-checked on a
+small instance. It holds along every run of the Rust core, one core or
+several (`run_mutex`, `multiRun_mutex`, `docs/refinement.md`).
 
 This holds only under assumptions A1–A4. It is the property most users think
 they are getting, and the one most likely to fail in production, because A3
@@ -173,11 +172,10 @@ client still tracks. In particular a client must not discard a lock it holds
 because a retried write failed its condition against the client's own earlier
 write (see 3.4).
 
-Proved at every size by an inductive invariant whose verification
-conditions cvc5 checks without Lean proofs, on the same module as P1, for
-clients that check the record's writer on a conflict (as the Rust core
-does); model-checked on a small instance; carried to every run of the Rust
-core by the same axiom as P1 (`run_no_spurious_loss`).
+Proved at every size by the same Lean invariant as P1, for clients that
+check the record's writer on a conflict (as the Rust core does);
+model-checked on a small instance; and along every run of the Rust core
+(`run_no_spurious_loss`).
 
 Narrowed on 2026-11-24 (`docs/refinement.md`). The client knows the send time
 only of requests it still tracks: the current one and one earlier request
@@ -477,9 +475,6 @@ The proofs do not cover, and the system trusts:
   These are covered by tests (T), not proofs.
 - Charon, Aeneas, the Rust compiler, the Lean kernel and Veil, including
   Veil's model checker, whose results are not kernel-checked.
-- cvc5, for P1: the P1 invariant's verification conditions are checked with
-  `veil.smt.trust` on. The P2 and P3 proofs are reconstructed for the Lean
-  kernel and do not trust it.
 - The parts of the refinement that are hypotheses, not theorems
   (`docs/refinement.md`, "What is assumed, not proved"): that events reflect
   what the store returned, that the core's clock is the model's time, and
@@ -497,8 +492,8 @@ The proofs do not cover, and the system trusts:
    bad choices, and each flag must produce a counterexample; that shows the
    model is sensitive enough to catch them. P2, P3 and P4 are also proved for
    every size with an inductive invariant (`scripts/veil_spec.py`, proofs
-   reconstructed for the Lean kernel), and P1 and P5 by a larger one whose
-   verification conditions cvc5 checks without Lean proofs.
+   reconstructed for the Lean kernel), and P1 and P5 by a larger one proved
+   in Lean (`verification/refinement`, `LockRefinement/P1/`).
 2. **Rust core, sans-IO** (`crates/lock-core`). A pure
    `step(cfg, me, state, event, now, nonce) -> (state, command)` per lock
    session. No async, no SDK, no clock reads, no `unsafe`.

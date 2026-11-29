@@ -164,11 +164,13 @@ when a resolving read showed one (`recvHeartbeatResolve`).
   the Rust core (`docs/refinement.md`). Without the assumption, `fencedBegin`
   breaks `no_open_snapshot`, which matches check 8.
 - P1 is proved for every size by a larger inductive invariant (95 more
-  clauses, `INVARIANTS_P1`), checked on a separate module
-  (`Models/LockClient/P1.lean`, `check-veil-invariants.py --p1`) with
-  cvc5's answers trusted. Its clauses are guarded by `holdMax < waitMin`,
+  clauses, `INVARIANTS_P1`), proved in Lean about the transition system the
+  refinement uses (`verification/refinement`, `LockRefinement/P1/`,
+  `reachable_p1`). `check-veil-invariants.py --p1` checks the same clauses
+  with cvc5, trusting its answers, as a faster check while editing them. Its
+  clauses are guarded by `holdMax < waitMin`,
   `stampAtSend`, `waitFromReceive` and `resolveByWriter`, the settings the
-  Rust core uses. The same module proves P5 with five more clauses,
+  Rust core uses. The same invariant proves P5 with five more clauses,
   guarded by `checkWriterOnConflict`: once a response shows the store no
   longer holds the client's session or a write it tracks, the store does
   not come to hold it again before the client acts on that response.
