@@ -232,6 +232,10 @@ pub struct Report {
     pub p2_violations: Vec<String>,
     pub p3_violations: Vec<String>,
     pub client_errors: Vec<String>,
+    /// `acquire` and `release` futures the application dropped
+    /// (`RunOptions::cancels`).
+    pub cancelled_acquires: u64,
+    pub cancelled_releases: u64,
     /// Every step, store operation and crash, in order, when the run was
     /// traced (`RunOptions::trace`); empty otherwise.
     pub trace: Vec<TraceEvent>,
@@ -764,6 +768,10 @@ struct ClientSpec {
     cut_offs: bool,
     /// How long an acquire waits before giving up.
     acquire_wait: Duration,
+    /// The application drops `acquire` and `release` futures part-way now
+    /// and then (a timeout around the call). To the protocol that is a
+    /// crash with the same owner id and writes still in flight.
+    cancels: bool,
     cfg: Config,
 }
 
@@ -812,8 +820,31 @@ async fn client_loop(spec: ClientSpec, oracle: Shared) -> turmoil::Result {
                 .unwrap()
                 .validity(v.owner, v.fence, now_d, until, v.releasing);
         });
+    // Its own stream, so turning cancels on changes nothing else a seed draws.
+    let mut crng = SmallRng::seed_from_u64(incarnation ^ 0xca9c_e11e_d0d0_0001);
     loop {
-        let lease = match client.acquire(KEY, spec.acquire_wait).await {
+        let acquiring = client.acquire(KEY, spec.acquire_wait);
+        let acquired = if spec.cancels && crng.random_bool(0.3) {
+            // Dropped after a random time: before the first write, with a
+            // write in flight, after the claim lands, or while waiting.
+            let after = Duration::from_millis(crng.random_range(1..4_000));
+            match tokio::time::timeout(after, acquiring).await {
+                Ok(r) => r,
+                Err(_) => {
+                    let mut o = oracle.lock().unwrap();
+                    o.report.cancelled_acquires += 1;
+                    o.log(TraceEvent::Crash {
+                        at: now(),
+                        owner,
+                        restart: false,
+                    });
+                    continue;
+                }
+            }
+        } else {
+            acquiring.await
+        };
+        let lease = match acquired {
             Ok(Some(l)) => {
                 let mut o = oracle.lock().unwrap();
                 o.acquired.push((spec.owner, l.fence()));
@@ -897,7 +928,22 @@ async fn client_loop(spec: ClientSpec, oracle: Shared) -> turmoil::Result {
             turmoil::repair(spec.name.as_str(), "store");
         }
         if rng.random_bool(0.7) {
-            let _ = lease.release().await;
+            if spec.cancels && crng.random_bool(0.3) {
+                let after = Duration::from_millis(crng.random_range(1..200));
+                if tokio::time::timeout(after, lease.release()).await.is_err() {
+                    // The `Lease` went with the future: abandoned part-way
+                    // through its release.
+                    let mut o = oracle.lock().unwrap();
+                    o.report.cancelled_releases += 1;
+                    o.log(TraceEvent::Crash {
+                        at: now(),
+                        owner,
+                        restart: false,
+                    });
+                }
+            } else {
+                let _ = lease.release().await;
+            }
         } else {
             // Abandon: the lock expires after one lease. For P9 this is a
             // holder crash.
@@ -938,6 +984,13 @@ pub struct RunOptions {
     /// clocks agree with real time up to a fixed offset, which is what the
     /// model's single clock describes (`monitor`).
     pub true_clocks: bool,
+    /// Clients also cancel: now and then an `acquire` or a `release` is
+    /// dropped at a random point (a caller's timeout), and the client goes
+    /// on to acquire again with the same owner id. Each is logged as a
+    /// `Crash` with `restart: false`, so the model monitor checks it as a
+    /// crash. Off by default, so seeds recorded without it replay as before.
+    /// Ignored in `Scenario::Crashes`, which has no faults besides crashes.
+    pub cancels: bool,
 }
 
 pub fn run(seed: u64, scenario: Scenario, clients: u64, duration: Duration) -> Report {
@@ -1005,6 +1058,7 @@ pub fn run_with(
                     rate_ppm,
                     pauses,
                     cut_offs: faults,
+                    cancels: faults && opts.cancels,
                     cfg,
                     acquire_wait: if faults {
                         // Long enough to wait out a lease more than once.

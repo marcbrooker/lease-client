@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use lock_sim::{run, Scenario};
+use lock_sim::{run, run_with, RunOptions, Scenario};
 
 fn seeds() -> Vec<u64> {
     if let Ok(s) = std::env::var("LOCK_SIM_SEED") {
@@ -272,5 +272,65 @@ fn holder_crashes_are_followed_by_a_takeover_within_p9() {
     eprintln!("crashes: P9 checked after {checked} holder crashes");
     if campaign() {
         assert!(checked > 0, "no holder crash to check P9 on");
+    }
+}
+
+/// Clients drop `acquire` and `release` futures at random points. The lock
+/// stays safe (P1 to P3), and the dropped sessions do not stop others from
+/// acquiring. The model monitor replays the same runs in
+/// `tests/monitor.rs` (`cancelling_runs_follow_the_model`).
+#[test]
+fn cancelling_clients_keep_p1_p2_p3() {
+    let (mut acquires, mut releases, mut acquisitions) = (0, 0, 0);
+    for seed in seeds() {
+        let r = run_with(
+            seed,
+            Scenario::Nominal,
+            3,
+            DURATION,
+            RunOptions {
+                cancels: true,
+                ..RunOptions::default()
+            },
+        );
+        assert!(
+            r.p2_violations.is_empty(),
+            "seed {seed}: P2 {:?}",
+            r.p2_violations
+        );
+        assert!(
+            r.p3_violations.is_empty(),
+            "seed {seed}: P3 {:?}",
+            r.p3_violations
+        );
+        let overlap = r.p1_interval_violations();
+        assert!(
+            overlap.is_empty(),
+            "seed {seed}: P1 (validity intervals overlap) {:?}",
+            &overlap[..overlap.len().min(3)]
+        );
+        let p1 = r.p1_violations();
+        assert!(
+            p1.is_empty(),
+            "seed {seed}: P1 (acts) {:?}",
+            &p1[..p1.len().min(3)]
+        );
+        assert!(
+            r.client_errors.is_empty(),
+            "seed {seed}: {:?}",
+            r.client_errors
+        );
+        acquires += r.cancelled_acquires;
+        releases += r.cancelled_releases;
+        acquisitions += r.acquisitions;
+    }
+    eprintln!(
+        "cancels: {acquires} acquires and {releases} releases dropped, {acquisitions} acquisitions"
+    );
+    // Non-vacuity.
+    assert!(acquisitions > 0);
+    if campaign() && seeds().len() >= 16 {
+        assert!(acquires > 0, "no acquire was cancelled");
+        assert!(releases > 0, "no release was cancelled");
     }
 }

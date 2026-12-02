@@ -397,6 +397,7 @@ impl DsqlStore {
         f: impl AsyncFnOnce(&mut Client) -> T,
     ) -> Result<T, StoreError> {
         let mut guard = match wait {
+            // await-audit: bounded: only `read` and `cas` pass `None`, and the driver wraps both in rpc_timeout; `fenced` passes Some(fenced_wait) and is bounded below.
             None => self.conn.lock().await,
             Some(d) => tokio::time::timeout(d, self.conn.lock())
                 .await
@@ -421,6 +422,7 @@ impl DsqlStore {
         let connected = match &mut *guard {
             // Awaited by reference: dropping this future leaves the task
             // and its handle in the slot.
+            // await-audit: task: the connect runs in its own spawned task, bounded by the 10 s connect timeout; this waits on its handle by reference.
             Slot::Connecting(h) => Some(h.await),
             _ => None,
         };

@@ -42,10 +42,19 @@ fn oracle() -> std::path::PathBuf {
 const OPTS: RunOptions = RunOptions {
     trace: true,
     true_clocks: true,
+    cancels: false,
 };
 
 fn traced(seed: u64, scenario: Scenario) -> (Vec<TraceEvent>, monitor::Params) {
-    let r = run_with(seed, scenario, monitor::CLIENTS as u64, DURATION, OPTS);
+    traced_with(seed, scenario, OPTS)
+}
+
+fn traced_with(
+    seed: u64,
+    scenario: Scenario,
+    opts: RunOptions,
+) -> (Vec<TraceEvent>, monitor::Params) {
+    let r = run_with(seed, scenario, monitor::CLIENTS as u64, DURATION, opts);
     let p = monitor::params(&timing(seed, scenario, monitor::CLIENTS as u64));
     (r.trace, p)
 }
@@ -55,6 +64,10 @@ fn traced(seed: u64, scenario: Scenario) -> (Vec<TraceEvent>, monitor::Params) {
 /// the model cannot express; those are counted and printed, and at least
 /// `min_complete` of the runs must replay to the end.
 fn campaign(scenario: Scenario, min_complete: f64) {
+    campaign_with(scenario, min_complete, OPTS);
+}
+
+fn campaign_with(scenario: Scenario, min_complete: f64, opts: RunOptions) {
     let path = oracle();
     let seeds = seeds();
     let mut complete = 0;
@@ -62,7 +75,7 @@ fn campaign(scenario: Scenario, min_complete: f64) {
     let (mut steps, mut events, mut replayed) = (0, 0, 0);
     let (mut ambiguous, mut fenced, mut fenced_late, mut late) = (0, 0, 0, 0);
     for &seed in &seeds {
-        let (trace, p) = traced(seed, scenario);
+        let (trace, p) = traced_with(seed, scenario, opts);
         let r: MonitorReport = monitor::check(&path, &trace, &p);
         if std::env::var("LOCK_SIM_MONITOR_VERBOSE").is_ok() {
             println!("seed {seed}: {r}");
@@ -121,6 +134,22 @@ fn nominal_runs_follow_the_model() {
 #[ignore = "needs the Veil oracle (scripts/build-veil-oracle.sh)"]
 fn crash_runs_follow_the_model() {
     campaign(Scenario::Crashes, 1.0);
+}
+
+/// Clients also drop `acquire` and `release` futures part-way (a caller's
+/// timeout). Each drop is a crash with the same owner id, so the model must
+/// accept the run: this is the check that cancelling is the model's `crash`.
+#[test]
+#[ignore = "needs the Veil oracle (scripts/build-veil-oracle.sh)"]
+fn cancelling_runs_follow_the_model() {
+    campaign_with(
+        Scenario::Nominal,
+        0.5,
+        RunOptions {
+            cancels: true,
+            ..OPTS
+        },
+    );
 }
 
 /// Long pauses break A3, which P1 needs, but not the client's protocol:

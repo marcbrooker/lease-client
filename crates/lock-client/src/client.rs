@@ -974,6 +974,7 @@ impl Lease {
     /// Waits until the status changes from `Held`.
     pub async fn wait_lost(&mut self) -> LeaseStatus {
         while *self.status.borrow_and_update() == LeaseStatus::Held {
+            // await-audit: task: the watch channel is fed by the holder task, which is spawned and always polled; if it ends the sender drops and this returns Err.
             if self.status.changed().await.is_err() {
                 break;
             }
@@ -998,7 +999,10 @@ impl Lease {
     /// returns.
     pub async fn release(self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
+        // await-audit: task: the receiver is the holder task, spawned and always polled; it drops the receiver when it ends, which makes this return Err.
+        // await-audit: (`rx.await` below waits for that same task's reply and ends if it drops the sender.)
         if self.release_tx.send(tx).await.is_ok() {
+            // await-audit: task: the holder task answers within its own timeouts (rpc_timeout per request, lease end overall) or drops the sender.
             if let Ok(result) = rx.await {
                 return result;
             }

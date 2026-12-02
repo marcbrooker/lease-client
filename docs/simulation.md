@@ -441,3 +441,21 @@ reach it.
   runs with clock rate error are checked by the oracles only.
 - **Clock rate error is applied in the driver** (`with_clock_rate_error`,
   a test hook absent from published builds). turmoil gives every host the same clock.
+
+## Cancellation
+
+`RunOptions { cancels: true, .. }` makes clients drop `acquire` and
+`release` futures at random points, as a caller's timeout does, and then
+acquire again with the same owner id. Each drop is logged as a `Crash` with
+`restart: false`, so the model monitor treats it as the model's `crash`
+(restart with no memory, in-flight write still able to land).
+`cancelling_clients_keep_p1_p2_p3` (`tests/sim.rs`) checks P1 to P3 on these
+runs; `cancelling_runs_follow_the_model` (`tests/monitor.rs`, needs the Veil
+oracle) replays them through the model. The cancel decisions use their own
+random stream, so seeds run without `cancels` replay as before.
+
+`scripts/audit-awaits.py` is the static side of the same question
+(futurelock). It lists every wait on a lock, semaphore, channel or task
+handle in the client crate and fails unless each one says why it cannot wait
+forever: a timeout bounds it (`bounded`), it waits only on a spawned task
+(`task`), or nothing else can hold the resource (`local`).
