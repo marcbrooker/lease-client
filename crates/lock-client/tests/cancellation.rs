@@ -281,6 +281,8 @@ async fn release_dropped_at_every_await_leaves_the_lock_recoverable() {
 #[tokio::test(start_paused = true)]
 async fn starved_acquire_never_yields_a_valid_lease_beside_a_new_holder() {
     let mut completed = false;
+    let mut gave_up = 0;
+    let mut dead_leases = 0;
     for k in 1..MAX_AWAITS {
         let w = world();
         let ctx = format!("acquire starved at await {k}");
@@ -306,13 +308,30 @@ async fn starved_acquire_never_yields_a_valid_lease_beside_a_new_holder() {
         let out = tokio::time::timeout(Duration::from_secs(60), fut)
             .await
             .unwrap_or_else(|_| panic!("{ctx}: acquire never finished once polled"));
-        if let Ok(Some(a_lease)) = out {
-            assert!(
-                !(a_lease.is_valid() && b.is_valid()),
-                "{ctx}: two valid leases (fences {} and {})",
-                a_lease.fence(),
-                b.fence()
-            );
+        // The outcome of a starved acquire is pinned: either it gives up
+        // (`None`), or it returns a lease that is already dead. It is never
+        // a live lease, and never an error.
+        match out {
+            Ok(None) => gave_up += 1,
+            Ok(Some(a_lease)) => {
+                assert!(!a_lease.is_valid(), "{ctx}: starved lease is valid");
+                assert!(
+                    a_lease.fence() < b.fence(),
+                    "{ctx}: starved fence is not older"
+                );
+                tokio::time::sleep(cfg().heartbeat_period + cfg().rpc_timeout).await;
+                assert!(
+                    a_lease.guard().is_none(),
+                    "{ctx}: starved lease has a guard"
+                );
+                assert_ne!(
+                    a_lease.status(),
+                    LeaseStatus::Held,
+                    "{ctx}: starved lease still says Held"
+                );
+                dead_leases += 1;
+            }
+            Err(e) => panic!("{ctx}: starved acquire failed: {e:?}"),
         }
         assert!(b.is_valid(), "{ctx}: new holder lost validity");
     }
@@ -320,6 +339,14 @@ async fn starved_acquire_never_yields_a_valid_lease_beside_a_new_holder() {
         completed,
         "acquire never completed within {MAX_AWAITS} awaits"
     );
+    // Both outcomes occur: before the claim write the acquire gives up; after
+    // it, the caller is handed a lease that is already lost. The second is
+    // safe but surprising: `Some` does not mean the caller holds the lock.
+    assert!(
+        gave_up > 0,
+        "no await point made the starved acquire give up"
+    );
+    assert!(dead_leases > 0, "no await point returned a dead lease");
 }
 
 /// The same starvation, once the lease exists: a `Lease` the caller never
@@ -341,4 +368,100 @@ async fn lease_is_driven_without_the_caller_polling_anything() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// A store with one connection: each operation holds the permit across its
+/// awaits, as a pool of size one (or a mutex around a connection) does.
+struct PoolStore {
+    inner: Arc<MemStore>,
+    pool: Arc<tokio::sync::Semaphore>,
+}
+
+impl Store for PoolStore {
+    async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
+        let _conn = self.pool.acquire().await.unwrap();
+        tokio::task::yield_now().await;
+        let r = self.inner.read(key).await;
+        tokio::task::yield_now().await;
+        r
+    }
+
+    async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
+        let _conn = self.pool.acquire().await.unwrap();
+        tokio::task::yield_now().await;
+        let r = self.inner.cas(key, expect, new).await;
+        tokio::task::yield_now().await;
+        r
+    }
+}
+
+/// Futurelock: one task polls an `acquire` until it holds the store's only
+/// connection, stops polling it (as a `select!` does with a branch it keeps),
+/// then awaits a second `acquire` that needs the connection. The second
+/// waits for the first, and the first waits for the task to poll it.
+///
+/// The client does not lock up: every store call runs under `rpc_timeout`, so
+/// the second `acquire` stops waiting for the connection, retries, and gives
+/// up at its own deadline. It returns `Ok(None)` within `wait` plus one
+/// `rpc_timeout`, as README promises. What it cannot do is get the lock: the
+/// connection is held by a future nobody polls. That starvation lasts as long
+/// as the caller keeps the first future alive.
+#[tokio::test(start_paused = true)]
+async fn acquire_stays_bounded_when_another_acquire_holds_the_store_connection() {
+    let wait = Duration::from_secs(5);
+    let mut completed = false;
+    let mut starved = 0;
+    for k in 1..MAX_AWAITS {
+        let client = Arc::new(
+            LockClient::with_owner(
+                PoolStore {
+                    inner: Arc::new(MemStore::new()),
+                    pool: Arc::new(tokio::sync::Semaphore::new(1)),
+                },
+                cfg(),
+                1,
+            )
+            .unwrap()
+            .with_tokio_clock(),
+        );
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let first = client.acquire("k1", wait);
+                let mut first = pin!(first);
+                if advance(first.as_mut(), k).await.is_some() {
+                    return None;
+                }
+                let holds = client.store().pool.available_permits() == 0;
+                // `first` stays alive, unpolled, while we wait here.
+                let started = Instant::now();
+                let second = client.acquire("k2", wait).await;
+                let took = started.elapsed();
+                let _ = &first;
+                Some((holds, second.map(|l| l.is_some()), took))
+            }
+        });
+        // Paused time jumps to this deadline if the task is stuck.
+        let out = tokio::time::timeout(Duration::from_secs(600), task)
+            .await
+            .unwrap_or_else(|_| panic!("await {k}: futurelock: second acquire never finished"))
+            .unwrap();
+        let Some((holds, second, took)) = out else {
+            completed = true;
+            break;
+        };
+        assert!(
+            took <= wait + cfg().rpc_timeout,
+            "await {k}: second acquire took {took:?}"
+        );
+        if holds {
+            assert_eq!(second, Ok(false), "await {k}: second got the lock");
+            starved += 1;
+        }
+    }
+    assert!(
+        completed,
+        "acquire never completed within {MAX_AWAITS} awaits"
+    );
+    assert!(starved > 0, "no await point left the connection held");
 }
