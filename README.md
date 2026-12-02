@@ -111,7 +111,9 @@ id. Create one per process and share it; it can hold many keys at once.
 `acquire` returns within `wait` plus one `rpc_timeout`. It is safe to drop
 or cancel. But if a write was in flight, the record may name this client
 with nobody renewing it, and the next acquirer (this client included) then
-waits out one lease. A client runs one session per key: a second `acquire`
+waits out one lease. If the caller does not poll `acquire` for so long after
+the claim is written that the lease has already run out by this client's
+clock, `acquire` returns `Ok(None)`, never a lease that is dead on arrival. A client runs one session per key: a second `acquire`
 for a key while one is in progress, or while a `Lease` for it is alive,
 fails with `Error::KeyInUse`.
 

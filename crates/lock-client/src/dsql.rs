@@ -893,6 +893,60 @@ mod tests {
         );
     }
 
+    /// Futurelock on the store's one connection. A task polls a `fenced`
+    /// call until it holds the connection mutex (waiting on a server that
+    /// never answers), stops polling it, and awaits a second `fenced` call.
+    /// The second waits on the mutex with no timeout of its own: `read` and
+    /// `cas` are bounded by the driver's `rpc_timeout`, but `fenced` is
+    /// called directly by the user and is not. Neither call can finish.
+    ///
+    /// Remove `ignore` once `fenced` bounds its wait for the connection.
+    #[tokio::test]
+    #[ignore = "futurelock: fenced waits on the connection mutex with no timeout"]
+    async fn fenced_does_not_futurelock_behind_an_unpolled_fenced() {
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(silent_server(
+            listener,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let sdk = SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let store = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks").unwrap();
+        let mut cfg = tokio_postgres::Config::new();
+        cfg.host("127.0.0.1")
+            .port(port)
+            .user("lock_client")
+            .dbname("postgres")
+            .ssl_mode(tokio_postgres::config::SslMode::Disable);
+        let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        *store.conn.lock().await = Slot::Ready(client);
+
+        let guard = FenceGuard {
+            key: "k".into(),
+            owner: 1,
+            fence: 1,
+        };
+        let stuck = tokio::time::timeout(Duration::from_secs(5), async {
+            let first = store.fenced(&guard, &[]);
+            let mut first = std::pin::pin!(first);
+            // One poll: `first` now holds the connection mutex.
+            std::future::poll_fn(|cx| {
+                let _ = std::future::Future::poll(first.as_mut(), cx);
+                std::task::Poll::Ready(())
+            })
+            .await;
+            // `first` stays alive and unpolled while we wait for the mutex.
+            store.fenced(&guard, &[]).await
+        })
+        .await;
+        assert!(stuck.is_ok(), "second fenced call never got the connection");
+    }
+
     #[test]
     fn iam_arns_are_checked_before_they_reach_sql() {
         assert!(valid_iam_arn("arn:aws:iam::123456789012:role/Console"));

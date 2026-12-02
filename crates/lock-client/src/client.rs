@@ -797,6 +797,17 @@ impl<S: Store> LockClient<S> {
             .drive(key, State::Idle, Event::Acquire { deadline }, &|_| {})
             .await?;
         match cmd {
+            // The caller may not have polled this future for a while after
+            // the claim was written (it was starved, or the runtime was
+            // stalled). If the lease has already run out by our own clock,
+            // another client may hold the lock, so report that nothing was
+            // acquired instead of a lease that is dead on arrival. The record
+            // may still name us, as after any acquire that gives up.
+            Command::Acquired { .. }
+                if !lock_core::is_valid(self.driver.core, s, self.driver.now()) =>
+            {
+                Ok(None)
+            }
             Command::Acquired { fence } => Ok(Some(Lease::start(
                 self.driver.clone(),
                 key,

@@ -274,15 +274,13 @@ async fn release_dropped_at_every_await_leaves_the_lock_recoverable() {
 
 /// `acquire` that is held but not polled (starved) at every await, for longer
 /// than a lease, while another client takes the lock. When it is polled again
-/// it must not hand back a lease that is valid next to the new holder's.
+/// it returns `None`: never a lease, live or dead, beside the new holder's.
 ///
 /// This is the "relies on the caller to drive it" case: between the claim
 /// write and the first poll after it, nothing renews the claim.
 #[tokio::test(start_paused = true)]
 async fn starved_acquire_never_yields_a_valid_lease_beside_a_new_holder() {
     let mut completed = false;
-    let mut gave_up = 0;
-    let mut dead_leases = 0;
     for k in 1..MAX_AWAITS {
         let w = world();
         let ctx = format!("acquire starved at await {k}");
@@ -308,45 +306,19 @@ async fn starved_acquire_never_yields_a_valid_lease_beside_a_new_holder() {
         let out = tokio::time::timeout(Duration::from_secs(60), fut)
             .await
             .unwrap_or_else(|_| panic!("{ctx}: acquire never finished once polled"));
-        // The outcome of a starved acquire is pinned: either it gives up
-        // (`None`), or it returns a lease that is already dead. It is never
-        // a live lease, and never an error.
-        match out {
-            Ok(None) => gave_up += 1,
-            Ok(Some(a_lease)) => {
-                assert!(!a_lease.is_valid(), "{ctx}: starved lease is valid");
-                assert!(
-                    a_lease.fence() < b.fence(),
-                    "{ctx}: starved fence is not older"
-                );
-                tokio::time::sleep(cfg().heartbeat_period + cfg().rpc_timeout).await;
-                assert!(
-                    a_lease.guard().is_none(),
-                    "{ctx}: starved lease has a guard"
-                );
-                assert_ne!(
-                    a_lease.status(),
-                    LeaseStatus::Held,
-                    "{ctx}: starved lease still says Held"
-                );
-                dead_leases += 1;
-            }
-            Err(e) => panic!("{ctx}: starved acquire failed: {e:?}"),
-        }
+        // A starved acquire never hands back a lease that is dead on
+        // arrival: it reports `None`, as any acquire that gives up does.
+        assert!(
+            matches!(out, Ok(None)),
+            "{ctx}: starved acquire returned {:?}",
+            out.map(|l| l.map(|l| (l.fence(), l.is_valid())))
+        );
         assert!(b.is_valid(), "{ctx}: new holder lost validity");
     }
     assert!(
         completed,
         "acquire never completed within {MAX_AWAITS} awaits"
     );
-    // Both outcomes occur: before the claim write the acquire gives up; after
-    // it, the caller is handed a lease that is already lost. The second is
-    // safe but surprising: `Some` does not mean the caller holds the lock.
-    assert!(
-        gave_up > 0,
-        "no await point made the starved acquire give up"
-    );
-    assert!(dead_leases > 0, "no await point returned a dead lease");
 }
 
 /// The same starvation, once the lease exists: a `Lease` the caller never
