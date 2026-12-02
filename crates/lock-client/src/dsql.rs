@@ -43,6 +43,8 @@ pub struct DsqlStore {
     role: String,
     table: String,
     conn: Mutex<Slot>,
+    /// How long `fenced` waits for the connection before giving up.
+    fenced_wait: Duration,
     /// After a failed connect, when the next may start (`Reconnect`).
     reconnect: std::sync::Mutex<Reconnect>,
     /// Test seam: replaces the IAM-and-TLS connect with a local one.
@@ -338,6 +340,7 @@ impl DsqlStore {
             role,
             table,
             conn: Mutex::new(Slot::Empty),
+            fenced_wait: Duration::from_secs(5),
             reconnect: std::sync::Mutex::default(),
             #[cfg(test)]
             connector: None,
@@ -384,8 +387,23 @@ impl DsqlStore {
     /// cancelled, the connect goes on, and the next request waits for the
     /// same connect instead of starting a new one, so a connect slower than
     /// `rpc_timeout` still completes and fills the slot.
-    async fn with_conn<T>(&self, f: impl AsyncFnOnce(&mut Client) -> T) -> Result<T, StoreError> {
-        let mut guard = self.conn.lock().await;
+    ///
+    /// `wait` bounds the wait for the connection mutex (`None`: unbounded,
+    /// for callers the driver already times out). A request that gives up
+    /// there has sent nothing.
+    async fn with_conn<T>(
+        &self,
+        wait: Option<Duration>,
+        f: impl AsyncFnOnce(&mut Client) -> T,
+    ) -> Result<T, StoreError> {
+        let mut guard = match wait {
+            None => self.conn.lock().await,
+            Some(d) => tokio::time::timeout(d, self.conn.lock())
+                .await
+                .map_err(|_| {
+                    StoreError::Transient("timed out waiting for the connection".into())
+                })?,
+        };
         if matches!(&*guard, Slot::Ready(c) if c.is_closed()) {
             *guard = Slot::Empty;
         }
@@ -491,6 +509,16 @@ impl DsqlStore {
     /// text), but the role [`DsqlAdmin::grant_lock_table`] creates cannot
     /// delete them.
     ///
+    /// How long [`DsqlStore::fenced`] waits for the store's one connection
+    /// when another request holds it, before returning
+    /// [`FencedOutcome::Retry`] with nothing applied. The default is 5 s.
+    /// Without a bound, a `fenced` call in the same task as an unpolled
+    /// request that holds the connection would wait forever (futurelock).
+    pub fn with_fenced_wait(mut self, wait: Duration) -> Self {
+        self.fenced_wait = wait;
+        self
+    }
+
     /// Keep fenced transactions short: well under `rpc_timeout`, and so well
     /// under the heartbeat period. The store has one connection, so this
     /// transaction holds up the holder's heartbeats and reads while it runs,
@@ -552,7 +580,7 @@ impl DsqlStore {
     ) -> FencedOutcome {
         let table = self.table.clone();
         let r = self
-            .with_conn(async |c| {
+            .with_conn(Some(self.fenced_wait), async |c| {
                 let tx = c.transaction().await?;
                 // A no-op update, so the lock row joins this transaction's
                 // write set (A6).
@@ -686,7 +714,7 @@ impl DsqlAdmin {
 impl Store for DsqlStore {
     async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
         let table = self.table.clone();
-        self.with_conn(async |c| Self::read_on(c, &table, key).await)
+        self.with_conn(None, async |c| Self::read_on(c, &table, key).await)
             .await?
     }
 
@@ -704,7 +732,7 @@ impl Store for DsqlStore {
             new.lease_ms as i64,
         ];
         let res = self
-            .with_conn(async |c| {
+            .with_conn(None, async |c| {
                 let applied = match expect {
                     None => {
                         let sql = format!(
@@ -900,9 +928,9 @@ mod tests {
     /// `cas` are bounded by the driver's `rpc_timeout`, but `fenced` is
     /// called directly by the user and is not. Neither call can finish.
     ///
-    /// Remove `ignore` once `fenced` bounds its wait for the connection.
+    /// `fenced` bounds that wait (`with_fenced_wait`), so the second call
+    /// returns `Retry` with nothing applied.
     #[tokio::test]
-    #[ignore = "futurelock: fenced waits on the connection mutex with no timeout"]
     async fn fenced_does_not_futurelock_behind_an_unpolled_fenced() {
         use std::sync::atomic::AtomicUsize;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -915,7 +943,9 @@ mod tests {
         let sdk = SdkConfig::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
             .build();
-        let store = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks").unwrap();
+        let store = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks")
+            .unwrap()
+            .with_fenced_wait(Duration::from_secs(1));
         let mut cfg = tokio_postgres::Config::new();
         cfg.host("127.0.0.1")
             .port(port)
@@ -944,7 +974,11 @@ mod tests {
             store.fenced(&guard, &[]).await
         })
         .await;
-        assert!(stuck.is_ok(), "second fenced call never got the connection");
+        let second = stuck.expect("second fenced call never returned");
+        assert!(
+            matches!(second, FencedOutcome::Retry(_)),
+            "unexpected outcome {second:?}"
+        );
     }
 
     #[test]
