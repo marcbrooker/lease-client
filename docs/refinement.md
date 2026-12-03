@@ -309,3 +309,29 @@ and with the assumption `fencedLocksRow` and the P2/P3 invariant.
   client in a set, and `multiRun_run`, `multiRun_R`, `multiRun_reachable`,
   `multiRun_fencing`, `multiRun_owner_only`, `multiRun_is_valid`.
 - `LockRefinement/Audit.lean`: axiom audit.
+
+### Cancellation
+
+`LockRefinement/Cancel.lean` makes the driver's await points explicit.
+`DRun` is `Run` with a driver that is either `ready` (between awaits) or
+`awaiting` (a store call or timer outstanding), and that can be cancelled in
+either: the caller drops `acquire`, the `Lease` is dropped, or the future is
+never polled again. A cancel is the model's `crash`, which parks a request in
+flight as one that may land later or never.
+
+- `drun_run`: every driver run is a `Run`, with each cancel a restart.
+- `drun_cancel`: a cancel is possible at every point.
+- `drun_R`, `drun_reachable`, and (trusting cvc5) `drun_mutex` and
+  `drun_no_spurious_loss`: the relation, reachability, P1 and P5 hold with
+  cancels at any await, after any number of cancelled sessions.
+
+A future that is never polled again is a driver left `awaiting` while the
+environment moves on, which `env` allows, so starvation is covered too.
+
+What the lemma rests on, and is argued rather than proved, since the driver
+is not translated: the driver keeps no protocol state outside the core state
+across an await; dropping its future sends nothing new; and `acquire`
+returning `None` for a lease that ran out before the caller polled it is a
+cancel of a `Holding` core. Futurelock (a wait on a resource an unpolled
+future holds) is outside the model; `scripts/audit-awaits.py` checks that
+every such wait in the client is bounded or waits only on a spawned task.

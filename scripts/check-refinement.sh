@@ -28,7 +28,7 @@ if grep -q "sorryAx" "$LOG"; then
 fi
 # The cvc5-checked P1 and P5 invariant is an axiom (Trusted.lean); only the
 # theorems that state they trust it may use it.
-trusted="'LockRefinement\.(run_mutex|run_no_spurious_loss|multiRun_mutex|multiRun_no_spurious_loss)'"
+trusted="'LockRefinement\.(run_mutex|run_no_spurious_loss|multiRun_mutex|multiRun_no_spurious_loss|drun_mutex|drun_no_spurious_loss)'"
 # Lean wraps long axiom lists; join each one back onto its line first.
 audit=$(awk '/depends on axioms/ { if (b != "") print b; b = $0; next }
              /^ / && b != "" { b = b $0; next }
