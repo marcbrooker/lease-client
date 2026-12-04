@@ -995,6 +995,18 @@ produces a counterexample:
   polled it is a cancel of a holding core. Tests drop every future at every
   await to back this up. Futurelock is outside the model; the await audit
   and tests cover it.
+- **The Shuttle tests cover the driver and the DSQL slot, not the network
+  stores.** DynamoDB and DSQL need tokio's network I/O, so under Shuttle
+  only the in-memory store and the extracted connection slot
+  (`conn_slot.rs`) run. The DSQL code around the slot (queries, error
+  classification) is covered by the single-threaded fake-Postgres tests.
+  Shuttle's schedules are random and PCT samples, not an exhaustive search.
+  Its virtual clock moves only when a task sleeps, so the tests check
+  orderings, not timing bounds. The rule that a dropped `Lease` lands at
+  most one more write assumes every store call waits at least once before
+  it takes effect, as a network call does. Sessions that end as `Lost`
+  are rare in these schedules (about 15 in 40,000), so that path is covered
+  mostly by the single-threaded tests.
 - **The model's environment is smaller than a real network.** It keeps one
   timed-out write per client: a newer timeout overwrites the older one, so
   the older write can never land. In the simulation it can, and the model
