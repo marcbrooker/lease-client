@@ -491,7 +491,7 @@ turns their results into events.
 
 These results are checked by the Lean kernel. No theorem depends on `sorry`.
 The only axioms are Lean's standard three (`propext`, `Classical.choice`,
-`Quot.sound`). The audits print this on every build. (The four run theorems
+`Quot.sound`). The audits print this on every build. (The six run theorems
 for P1 and P5 also use a trusted axiom for the SMT-checked result; they are
 under "What is proved with an SMT solver".) Each result is about
 the Lean that Aeneas generates from the Rust source, not a hand-written
@@ -606,6 +606,18 @@ Separately:
   on a `Run` of its own (`multiRun_run`): each stays related to its client,
   and P2, P3 and P4 hold along the whole run (`multiRun_fencing`,
   `multiRun_owner_only`).
+- **Cancellation** (`Cancel.lean`). Dropping an `acquire` or a `Lease`
+  future at any await, or never polling it again, is a restart of the core,
+  which the model already allows as `crash`. `DRun` is `Run` with the
+  driver's await points explicit, and a cancel possible at each.
+  `drun_run` shows every driver run is a `Run`, so everything proved of
+  runs holds with cancels at any await, after any number of cancelled
+  sessions: `drun_R`, `drun_reachable`, and (trusting cvc5) `drun_mutex`
+  and `drun_no_spurious_loss`. `drun_cancel` shows a cancel is possible
+  everywhere. A future that is never polled again is a driver left waiting
+  while the environment moves on, which a run already allows. The driver is
+  not translated to Lean, so three facts are argued, not proved (see "What is
+  not covered").
 
 **Evidence the proofs constrain behaviour.** `python3
 scripts/proof_mutants.py` (about 20 minutes) applies each of these small
@@ -709,8 +721,9 @@ These results are weaker than P2, P3 and P4's in two ways:
   From it, `run_mutex` shows that when the Rust core judges its lease
   valid no other client in the model does, `multiRun_mutex` that no two
   cores of a multi-core run do at once, and `run_no_spurious_loss` and
-  `multiRun_no_spurious_loss` give P5. The axiom audit shows the axiom in
-  exactly those four theorems, and `scripts/check-refinement.sh` fails if
+  `multiRun_no_spurious_loss` give P5. `drun_mutex` and
+  `drun_no_spurious_loss` give both with cancellation (below). The axiom
+  audit shows the axiom in exactly those six theorems, and `scripts/check-refinement.sh` fails if
   any other theorem comes to depend on it. It trusts cvc5, and that two
   elaborations of the same model text give the same transition system.
 
@@ -748,6 +761,27 @@ produces a counterexample:
 
 ## What is tested
 
+- **Cancellation and starvation** (`crates/lock-client/tests/cancellation.rs`).
+  Each public future is dropped, or left unpolled for three leases, at every
+  await it has. A test store yields before and after every operation, so a
+  drop can come before a request, with a write applied and its reply unseen,
+  or at a timer. After a dropped `acquire` or `release`, a second client
+  takes the lock within the P9 bound with a larger fence, and nothing keeps
+  writing the record; a live holder is never disturbed. A dropped `acquire`
+  can leave its claim behind, which costs the next client one lease (the
+  test requires that case to occur). A starved `acquire` returns `None`,
+  never a lease that is dead on arrival. Two tests check futurelock: an
+  `acquire` stays bounded behind another that holds a one-connection store,
+  and DSQL's `fenced` bounds its wait for the connection
+  (`with_fenced_wait`).
+- **Cancel faults in the simulation** (`RunOptions::cancels`, `docs/simulation.md`).
+  Clients drop `acquire` and `release` at random points and acquire again
+  with the same owner id. P1 to P3 hold, and the model monitor replays the
+  runs as crashes (`cancelling_runs_follow_the_model`).
+- **Untimed waits** (`scripts/audit-awaits.py`). Every wait on a lock,
+  channel or task handle in the client crate must say why it cannot wait
+  forever: a timeout bounds it, it waits on a spawned task, or nothing else
+  can hold it. The script fails on any wait without that note.
 - **`lock-core`.** 19 unit tests of acquisition, heartbeats, ambiguous
   outcomes and release, including release while a heartbeat is unresolved.
 - **`lock-client` driver.** 26 tests in `tests/driver.rs`. Six check the
@@ -895,6 +929,14 @@ produces a counterexample:
 - **The refinement is conditional.** It needs the configuration the core
   implements: every design flag on, the model's wait time equal to the lease,
   and the model's version bound above every `u64`.
+- **Cancellation rests on three facts about the driver, argued not proved.**
+  The Rust driver is not translated to Lean. `Cancel.lean` assumes it keeps
+  no protocol state outside the core across an await (`Claim` and `Shared`
+  are local mirrors), that dropping its future sends nothing new, and that
+  `acquire` returning `None` for a lease that ran out before the caller
+  polled it is a cancel of a holding core. Tests drop every future at every
+  await to back this up. Futurelock is outside the model; the await audit
+  and tests cover it.
 - **The model's environment is smaller than a real network.** It keeps one
   timed-out write per client: a newer timeout overwrites the older one, so
   the older write can never land. In the simulation it can, and the model
