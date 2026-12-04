@@ -34,6 +34,8 @@ midway, your files are untouched; the next run replaces the worktree.
 Exit status 0 only if every selected mutant is caught where expected.
 """
 
+from __future__ import annotations
+
 import argparse
 import fcntl
 import os

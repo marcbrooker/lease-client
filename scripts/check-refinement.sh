@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Builds the refinement proofs that relate the Aeneas model of the Rust core
 # to the Veil protocol model, in the joint workspace (target/veil).
 #
@@ -10,7 +10,8 @@
 # else is built from the repository in place.
 set -euo pipefail
 
-ROOT=${0:A:h:h}
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/lib.sh"
 WS="$ROOT/target/veil"
 "$ROOT/scripts/setup-joint-workspace.sh" >/dev/null
 
@@ -23,7 +24,7 @@ PATH="$HOME/.elan/bin:$PATH" LEAN_NUM_THREADS=${REFINE_THREADS:-8} lake build Lo
   || { grep -E "^error" -A20 "$LOG" | head -80; exit 1; }
 grep "depends on axioms" "$LOG" || true
 if grep -q "sorryAx" "$LOG"; then
-  print -u2 "a refinement theorem depends on sorry"
+  err "a refinement theorem depends on sorry"
   exit 1
 fi
 # The cvc5-checked P1 and P5 invariant is an axiom (Trusted.lean); only the
@@ -34,8 +35,8 @@ audit=$(awk '/depends on axioms/ { if (b != "") print b; b = $0; next }
              /^ / && b != "" { b = b $0; next }
              { if (b != "") print b; b = "" }
              END { if (b != "") print b }' "$LOG")
-if print -r -- "$audit" | grep "p1_p5_invariant" | grep -vqE "$trusted"; then
-  print -u2 "a refinement theorem outside Trusted.lean depends on p1_p5_invariant"
+if printf '%s\n' "$audit" | grep "p1_p5_invariant" | grep -vqE "$trusted"; then
+  err "a refinement theorem outside Trusted.lean depends on p1_p5_invariant"
   exit 1
 fi
-print "refinement proofs checked; no sorry."
+say "refinement proofs checked; no sorry."

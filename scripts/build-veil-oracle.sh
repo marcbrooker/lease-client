@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Builds the Veil oracle, target/veil-oracle/ModelCheckerMain: the protocol
 # model's transitions as a native program, for the simulation monitor
 # (crates/lock-sim/src/monitor.rs, docs/simulation.md).
@@ -15,29 +15,30 @@
 # time; the model module is rebuilt only when Protocol.lean changes.
 set -euo pipefail
 
-ROOT=${0:A:h:h}
-VEIL_SRC="${LOCK_CLIENT_VEIL:-$HOME/.cache/unveil/skill/7277d7f05700-aarch64-darwin}"
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/lib.sh"
+VEIL_SRC=$(veil_src)
 WS="$ROOT/target/veil-monitor"
 OUT="$ROOT/target/veil-oracle"
 PROTO="$ROOT/verification/veil/LockClient/Protocol.lean"
 
 if [[ ! -f "$WS/lakefile.lean" ]]; then
   mkdir -p "$ROOT/target"
-  cp -Rc "$VEIL_SRC" "$WS"
+  cow_copy "$VEIL_SRC" "$WS"
 fi
 
 model="$WS/Models/LockClient/MonitorModel.lean"
-mkdir -p "${model:h}"
+mkdir -p "$(dirname "$model")"
 tmp=$(mktemp)
 n=$(grep -n '^#gen_spec' "$PROTO" | cut -d: -f1)
 {
-  print -- "-- GENERATED from verification/veil/LockClient/Protocol.lean (up to #gen_spec)"
-  print -- "-- by scripts/build-veil-oracle.sh. Do not edit."
+  say "-- GENERATED from verification/veil/LockClient/Protocol.lean (up to #gen_spec)"
+  say "-- by scripts/build-veil-oracle.sh. Do not edit."
   head -n "$n" "$PROTO"
-  print
-  print "#gen_executable"
-  print
-  print "end LockProtocol"
+  say ""
+  say "#gen_executable"
+  say ""
+  say "end LockProtocol"
 } > "$tmp"
 if ! cmp -s "$tmp" "$model"; then mv "$tmp" "$model"; else rm "$tmp"; fi
 cp "$ROOT/verification/monitor/Oracle.lean" "$WS/Models/LockClient/Oracle.lean"
@@ -56,5 +57,5 @@ if grep -q "error" "$LOG"; then grep -E "error" -A10 "$LOG" | head -60; exit 1; 
 answer=$(printf 'init 1 2\nrun startAcquire 0;storeRead 0;recvAcquireRead 0;sendAcquire 0;storeApply 0;recvAcquire 0\nquit\n' \
   | "$OUT/ModelCheckerMain" | tail -1)
 [[ "$answer" == "S 0 0 1 1 0 1 2 "*" holding 1 "* ]] \
-  || { print -u2 "oracle smoke test failed: $answer"; exit 1; }
-print "Veil oracle ready: $OUT/ModelCheckerMain"
+  || { err "oracle smoke test failed: $answer"; exit 1; }
+say "Veil oracle ready: $OUT/ModelCheckerMain"

@@ -22,16 +22,27 @@ import time
 
 
 def physical_gib():
+    """Physical memory in GiB, on Linux (/proc/meminfo) or macOS (sysctl)."""
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) / 2**20
+    except OSError:
+        pass
     try:
         return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True)) / 2**30
     except (OSError, subprocess.CalledProcessError, ValueError):
-        try:
-            for line in open("/proc/meminfo"):
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) / 2**20
-        except OSError:
-            pass
-    return 16.0
+        return 16.0
+
+
+def default_veil_src():
+    """The Unveil skill's pinned Veil workspace for this machine."""
+    import pathlib
+    import platform
+    machine = platform.machine().lower()
+    arch = "aarch64" if machine in ("arm64", "aarch64") else machine
+    os_name = "darwin" if sys.platform == "darwin" else "linux"
+    return pathlib.Path.home() / f".cache/unveil/skill/7277d7f05700-{arch}-{os_name}"
 
 
 class Watchdog(threading.Thread):
@@ -47,7 +58,7 @@ class Watchdog(threading.Thread):
         self.stop = threading.Event()
 
     def ours(self):
-        out = subprocess.run(["ps", "-axo", "pid=,rss=,command="], capture_output=True, text=True).stdout
+        out = subprocess.run(["ps", "-eo", "pid=,rss=,args="], capture_output=True, text=True).stdout
         procs = []
         for line in out.splitlines():
             parts = line.split(None, 2)

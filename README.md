@@ -454,9 +454,15 @@ finds all three.
   `lake exe cache get` in `verification/aeneas`, so Mathlib is downloaded
   rather than built.
 - **Veil.** The scripts use the Veil workspace installed by the Unveil skill
-  (`~/.cache/unveil/skill/7277d7f05700-aarch64-darwin`, Lean 4.35.0), and its
-  `veil_build.py`. They clone it copy-on-write into `target/veil`. Override
-  the locations with `LOCK_CLIENT_VEIL` and `UNVEIL_SKILL`.
+  (`~/.cache/unveil/skill/7277d7f05700-<arch>-<os>`, for example
+  `aarch64-darwin`, `aarch64-linux` or `x86_64-linux`; Lean 4.35.0), and its
+  `veil_build.py`. They clone it into `target/veil`, copy-on-write where the
+  file system allows. Override the locations with `LOCK_CLIENT_VEIL` and
+  `UNVEIL_SKILL`.
+- **Shell and platform.** The scripts are bash (4 or later is not needed;
+  3.2 on macOS works) and run on Linux (x86_64, aarch64) and macOS (arm64).
+  `scripts/lib.sh` holds the platform differences. The Python scripts need
+  Python 3.9 or later.
 - **Joint workspace.** `./scripts/check-refinement.sh` sets it up itself, by
   adding Aeneas and its dependencies to `target/veil` from
   `verification/aeneas`. Build `verification/aeneas` first.

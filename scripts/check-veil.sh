@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Builds the Veil protocol model, runs its model checks, and fails unless
 # every check gives the result its `-- expect:` comment states.
 #
@@ -21,8 +21,9 @@
 # scripts/check_veil_wrapper_test.py runs this script against a stub build.
 set -euo pipefail
 
-ROOT=${0:A:h:h}
-VEIL_SRC="${LOCK_CLIENT_VEIL:-$HOME/.cache/unveil/skill/7277d7f05700-aarch64-darwin}"
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/lib.sh"
+VEIL_SRC=$(veil_src)
 WS="${LOCK_CLIENT_VEIL_WS:-$ROOT/target/veil}"
 BUILD="${UNVEIL_SKILL:-$HOME/.kiro/skills/unveil}/scripts/veil_build.py"
 MODULE=${1:-Protocol}
@@ -32,8 +33,8 @@ LOG="$WS/.unveil/logs/Models.LockClient.$MODULE.log"
 python3 "$ROOT/scripts/veil_expect_test.py" -q 2>&1 | tail -1
 
 if [[ ! -f "$WS/lakefile.lean" ]]; then
-  mkdir -p "${WS:h}"
-  cp -Rc "$VEIL_SRC" "$WS"
+  mkdir -p "$(dirname "$WS")"
+  cow_copy "$VEIL_SRC" "$WS"
 fi
 
 mkdir -p "$WS/Models/LockClient"
@@ -49,7 +50,7 @@ guard_args=()
 if [[ -n "${VEIL_MEM_GIB:-}" ]]; then
   guard_args=(--mem-gib "$VEIL_MEM_GIB")
 fi
-python3 "$ROOT/scripts/memguard.py" "${guard_args[@]}" "$WS" -- \
+python3 "$ROOT/scripts/memguard.py" ${guard_args[@]+"${guard_args[@]}"} "$WS" -- \
   python3 "$BUILD" build "$WS" "Models/LockClient/$MODULE.lean" --no-beam --timeout "${VEIL_TIMEOUT:-3600}"
 
 python3 "$ROOT/scripts/veil_expect.py" check "$ROOT/verification/veil/LockClient/$MODULE.lean" "$LOG"

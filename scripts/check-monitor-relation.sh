@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Checks the model monitor's R, E and CmdR (crates/lock-sim/src/monitor.rs)
 # against the definitions the refinement proof uses
 # (verification/refinement/LockRefinement/Relation.lean).
@@ -16,7 +16,8 @@
 # refinement is already built.
 set -euo pipefail
 
-ROOT=${0:A:h:h}
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/lib.sh"
 WS="$ROOT/target/veil"
 SAMPLES="$ROOT/target/monitor-relation-samples.txt"
 
@@ -27,7 +28,7 @@ python3 "$ROOT/scripts/veil_spec.py" "$ROOT/verification/veil/LockClient/Protoco
 cd "$ROOT"
 LOCK_SIM_RELATION_SAMPLES="$SAMPLES" cargo test -q -p lock-sim --release --test monitor \
   -- --ignored --nocapture write_relation_samples 2>&1 | grep -E "samples|panicked" || true
-[[ -s "$SAMPLES" ]] || { print -u2 "no samples written"; exit 1; }
+[[ -s "$SAMPLES" ]] || { err "no samples written"; exit 1; }
 
 LOG="$ROOT/target/monitor-relation.log"
 cd "$WS"

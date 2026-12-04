@@ -1,9 +1,10 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Rust tests, then the Lean proofs about the Aeneas model of the core, with an
 # axiom audit. Does not re-extract; run ./scripts/extract-lean.sh for that.
 set -euo pipefail
 
-ROOT=${0:A:h:h}
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/lib.sh"
 cd "$ROOT"
 
 cargo fmt --all -- --check
@@ -15,7 +16,7 @@ LOG="$ROOT/target/aeneas-build.log"
 PATH="$HOME/.elan/bin:$PATH" lake build > "$LOG" 2>&1 || { tail -40 "$LOG"; exit 1; }
 grep "depends on axioms" "$LOG" || true
 if grep -q "sorryAx" "$LOG"; then
-  print -u2 "a theorem depends on sorry"
+  err "a theorem depends on sorry"
   exit 1
 fi
-print "Aeneas proofs checked; no sorry."
+say "Aeneas proofs checked; no sorry."

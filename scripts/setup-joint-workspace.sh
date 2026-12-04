@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Turns target/veil (a copy-on-write clone of the pinned Veil workspace) into a
 # joint workspace that can also import the Aeneas library, so one Lean file can
 # import both the Veil protocol model and the Aeneas model of the Rust core.
@@ -12,16 +12,17 @@
 # Idempotent. Nothing under ~/.cache is modified.
 set -euo pipefail
 
-ROOT=${0:A:h:h}
-VEIL_SRC="${LOCK_CLIENT_VEIL:-$HOME/.cache/unveil/skill/7277d7f05700-aarch64-darwin}"
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/lib.sh"
+VEIL_SRC=$(veil_src)
 WS="$ROOT/target/veil"
 AEN="$ROOT/verification/aeneas"
 
 if [[ ! -f "$WS/lakefile.lean" ]]; then
   mkdir -p "$ROOT/target"
-  cp -Rc "$VEIL_SRC" "$WS"
+  cow_copy "$VEIL_SRC" "$WS"
 fi
-[[ -d "$AEN/.lake/packages/mathlib" ]] || { print -u2 "build $AEN first"; exit 1; }
+[[ -d "$AEN/.lake/packages/mathlib" ]] || { err "build $AEN first"; exit 1; }
 
 python3 - "$WS" "$AEN" <<'EOF'
 import json, sys, pathlib
@@ -47,7 +48,7 @@ EOF
 
 for pkg in aeneas mathlib plausible LeanSearchClient importGraph Cli; do
   if [[ ! -d "$WS/.lake/packages/$pkg" ]]; then
-    cp -Rc "$AEN/.lake/packages/$pkg" "$WS/.lake/packages/$pkg"
+    cow_copy "$AEN/.lake/packages/$pkg" "$WS/.lake/packages/$pkg"
   fi
 done
 
@@ -66,4 +67,4 @@ lean_lib LockRefinement where
   globs := #[.submodules `LockRefinement]
 EOF
 fi
-print "joint workspace ready: $WS"
+say "joint workspace ready: $WS"

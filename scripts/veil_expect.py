@@ -20,6 +20,8 @@ a "no violation" result as not conclusive (depth-bounded or random-walk runs)
 and lets an expected violation that was not found be reported as MISSED.
 """
 
+from __future__ import annotations
+
 import argparse
 import re
 import sys

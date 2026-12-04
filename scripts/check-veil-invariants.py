@@ -28,13 +28,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from veil_spec import spec_text
+from memguard import default_veil_src
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from memguard import default_veil_src  # noqa: E402
+from veil_spec import spec_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "verification/veil/LockClient/Protocol.lean"
 WS = Path(os.environ.get("LOCK_CLIENT_VEIL_WS", ROOT / "target/veil"))
-VEIL_SRC = Path(os.environ.get("LOCK_CLIENT_VEIL",
-                               Path.home() / ".cache/unveil/skill/7277d7f05700-aarch64-darwin"))
+VEIL_SRC = Path(os.environ.get("LOCK_CLIENT_VEIL") or default_veil_src())
 BUILD = Path(os.environ.get("UNVEIL_SKILL", Path.home() / ".kiro/skills/unveil")) / "scripts/veil_build.py"
 
 

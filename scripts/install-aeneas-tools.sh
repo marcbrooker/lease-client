@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Installs the pinned Charon and Aeneas binaries under target/verification-tools.
 #
 # Aeneas 5a392f4 is the last Aeneas commit on Lean v4.35.0, the Lean version
@@ -13,7 +13,8 @@ CHARON_COMMIT=454586e9b770231e66d2062993e632dfc06463e2
 AENEAS_SHORT=5a392f4
 AENEAS_TAG=nightly-2026.11.09-5a392f4
 
-ROOT=${0:A:h:h}
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/lib.sh"
 TOOLS="${LOCK_CLIENT_TOOLS:-$ROOT/target/verification-tools/aeneas-$AENEAS_SHORT}"
 CHARON_DIR="$TOOLS/charon"
 AENEAS_DIR="$TOOLS/aeneas"
@@ -30,10 +31,10 @@ if [[ ! -x "$CHARON_DIR/bin/charon" ]]; then
 fi
 
 if [[ ! -x "$AENEAS_DIR/aeneas" ]]; then
-  ARCHIVE="$TOOLS/aeneas-macos-aarch64.tar.gz"
+  ARCHIVE="$TOOLS/$AENEAS_ASSET.tar.gz"
   gh release download "$AENEAS_TAG" \
     --repo AeneasVerif/aeneas \
-    --pattern aeneas-macos-aarch64.tar.gz \
+    --pattern $AENEAS_ASSET.tar.gz \
     --dir "$TOOLS" \
     --clobber
   mkdir -p "$AENEAS_DIR"
@@ -41,9 +42,9 @@ if [[ ! -x "$AENEAS_DIR/aeneas" ]]; then
 fi
 
 if [[ "$("$AENEAS_DIR/aeneas" -version)" != *"$AENEAS_SHORT"* ]]; then
-  print -u2 "unexpected Aeneas binary version"
+  err "unexpected Aeneas binary version"
   exit 1
 fi
 
-print "charon: $CHARON_DIR/bin/charon"
-print "aeneas: $AENEAS_DIR/aeneas"
+say "charon: $CHARON_DIR/bin/charon"
+say "aeneas: $AENEAS_DIR/aeneas"

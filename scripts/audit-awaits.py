@@ -34,6 +34,8 @@ any wait is unannotated. scripts/audit-awaits.py --self-test checks the
 scanner itself.
 """
 
+from __future__ import annotations
+
 import argparse
 import pathlib
 import re

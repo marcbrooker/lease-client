@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Extracts the sans-IO core to Lean with Charon and Aeneas, and requires the
 # result to match the checked-in model byte for byte. Pass --write to accept a
 # new model, then review its diff.
@@ -6,7 +6,8 @@
 # Run ./scripts/install-aeneas-tools.sh first.
 set -euo pipefail
 
-ROOT=${0:A:h:h}
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/lib.sh"
 TOOLS="${LOCK_CLIENT_TOOLS:-$ROOT/target/verification-tools/aeneas-5a392f4}"
 CHARON="$TOOLS/charon/bin/charon"
 AENEAS="$TOOLS/aeneas/aeneas"
@@ -33,10 +34,10 @@ cargo clean -q -p distributed-lock-core --manifest-path "$ROOT/Cargo.toml"
   "$ROOT/target/lock_core.llbc"
 
 if [[ ${1:-} == --write ]]; then
-  mkdir -p "${EXPECTED:h}"
+  mkdir -p "$(dirname "$EXPECTED")"
   cp "$ACTUAL" "$EXPECTED"
-  print "updated $EXPECTED"
+  say "updated $EXPECTED"
 else
   diff -u "$EXPECTED" "$ACTUAL"
-  print "Aeneas extraction matches $EXPECTED"
+  say "Aeneas extraction matches $EXPECTED"
 fi

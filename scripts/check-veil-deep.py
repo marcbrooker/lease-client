@@ -40,12 +40,12 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from memguard import Watchdog, physical_gib  # noqa: E402
+from memguard import Watchdog, default_veil_src, physical_gib  # noqa: E402
 import veil_expect  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = ROOT / "verification/veil/LockClient/Protocol.lean"
-VEIL_SRC = Path(os.environ.get("LOCK_CLIENT_VEIL", Path.home() / ".cache/unveil/skill/7277d7f05700-aarch64-darwin"))
+VEIL_SRC = Path(os.environ.get("LOCK_CLIENT_VEIL") or default_veil_src())
 WS = ROOT / "target/veil"
 BUILD = Path(os.environ.get("UNVEIL_SKILL", Path.home() / ".kiro/skills/unveil")) / "scripts/veil_build.py"
 
