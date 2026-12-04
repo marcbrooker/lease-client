@@ -7,9 +7,12 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$ROOT/scripts/lib.sh"
 cd "$ROOT"
 
-cargo fmt --all -- --check
-cargo clippy -q --workspace --all-targets -- -D warnings
-cargo test -q --workspace
+# scripts/check.sh has already run these when it sets VERIFY_AENEAS_SKIP_RUST.
+if [[ -z "${VERIFY_AENEAS_SKIP_RUST:-}" ]]; then
+  cargo fmt --all -- --check
+  cargo clippy -q --workspace --all-targets -- -D warnings
+  cargo test -q --workspace
+fi
 
 cd verification/aeneas
 LOG="$ROOT/target/aeneas-build.log"

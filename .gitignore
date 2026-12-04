@@ -4,3 +4,4 @@ target/
 verification/aeneas/.lake/
 .DS_Store
 *.zip
+__pycache__/

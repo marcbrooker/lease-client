@@ -331,19 +331,31 @@ a broken store into a busy loop of acquires; back off between attempts.
 
 ## Re-checking after a change
 
-The checks fall into tiers by cost and by the tools they need. Run the tier
-that matches what you changed.
+One command picks the checks from what you changed and runs them:
 
-| You changed | Run | Why |
-|---|---|---|
-| Any Rust | `cargo fmt --check`, `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo test --workspace` | Unit, driver, codec and simulation tests (about a minute) |
-| `crates/lock-core` | then `./scripts/extract-lean.sh`, `./scripts/verify-aeneas.sh`, `./scripts/check-refinement.sh` | The Lean model must be regenerated and the proofs rerun |
-| `verification/veil/LockClient/Protocol.lean` | `./scripts/check-veil.sh` (about 13.5 GiB), then `./scripts/check-refinement.sh` | The gate fails unless all nine checks give their `-- expect:` result; the refinement imports the model and proves the P2/P3 invariant on it, so it fails unless every clause is proved for every action (`python3 scripts/check-veil-invariants.py` runs that part alone). A new check needs an `-- expect:` line |
-| `verification/aeneas` or `verification/refinement` proofs | `./scripts/verify-aeneas.sh` or `./scripts/check-refinement.sh` | |
-| `crates/lock-client/src/client.rs` (the driver) | `LOCK_SIM_SEEDS=200 cargo test -p lock-sim --release`, then `LOCK_SIM_SEEDS=200 cargo test -p lock-sim --release --test monitor -- --ignored` | The proofs do not cover the driver; the simulation does, and the monitor checks its runs against the Veil model (needs `scripts/build-veil-oracle.sh` once, and again after the model changes) |
-| `crates/lock-client/src/client.rs`, `rt.rs` or `conn_slot.rs` | `scripts/shuttle.sh` (about 15 s), and `python3 scripts/cancel_mutants.py` (about 10 minutes) after changing a test | The Shuttle tests explore the driver's interleavings across tasks; the mutants check the cancellation tests still see the mistakes they are for |
-| `crates/lock-sim/src/monitor.rs`, or `Relation.lean` | `scripts/check-monitor-relation.sh` | The monitor's copy of `R`, `E` and `CmdR` must agree with the proof's |
-| A backend or the codec | The conformance tests against the real services (below) | The simulation uses an in-memory store |
+```sh
+scripts/check.sh            # what differs from origin/main, committed or not
+```
+
+Or name the levels; they combine (`--core --driver`), and every level that
+builds Rust runs `--quick` first:
+
+| Level | Runs | When | Time |
+|---|---|---|---|
+| `--quick` | fmt, clippy (default and all features), all tests, the await audit, the scripts' self-tests | any change | ~3 min |
+| `--driver` | the simulation and the model monitor (`LOCK_SIM_SEEDS`, default 200), Shuttle | `lock-client`'s driver, `lock-sim` | ~10 min |
+| `--core` | re-extract the core with Charon and Aeneas, then the Aeneas and refinement proofs | `lock-core` | ~10 min |
+| `--model` | the nine Veil model checks (13.5 GiB), then the proofs | `Protocol.lean` | ~10 min |
+| `--proofs` | the Aeneas and refinement proofs | `verification/aeneas` or `refinement` | ~1 min warm |
+| `--relation` | the monitor's `R`, `E` and `CmdR` against `Relation.lean` | the monitor, `Relation.lean` | ~1 min |
+| `--mutants` | cancellation, simulation and proof mutants: each must be caught | after changing a test or a proof | ~40 min |
+| `--dynamodb`, `--dsql` | conformance against the real service (below) | a backend or the codec | |
+| `--all` | every level but the real services | before a release | ~1.5 h |
+
+It stops at the first failure and prints each step's result and time.
+`--dry-run` lists the steps; `--base REF` changes what `--auto` compares
+against. The individual scripts it calls are in `scripts/`, and each says
+what it does at its top.
 
 `extract-lean.sh` fails when the regenerated Lean differs from the checked-in
 copy. Review the diff, accept it with `./scripts/extract-lean.sh --write`,
@@ -362,9 +374,9 @@ delete nothing:
 
 ```sh
 LOCK_CLIENT_DDB_TABLE=<lock-table> LOCK_CLIENT_DDB_RESOURCE_TABLE=<data-table> \
-  cargo test -p distributed-lock-client --features dynamodb --test dynamodb -- --ignored
+  scripts/check.sh --dynamodb
 LOCK_CLIENT_DSQL_ENDPOINT=<id>.dsql.<region>.on.aws LOCK_CLIENT_DSQL_IAM_ARN=<iam-role-arn> \
-  cargo test -p distributed-lock-client --features dsql --test dsql -- --ignored --test-threads 1
+  AWS_REGION=<region> scripts/check.sh --dsql
 ```
 
 The DSQL race tests pause a fenced transaction mid-flight, and the
