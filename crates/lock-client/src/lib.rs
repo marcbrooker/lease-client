@@ -33,7 +33,15 @@
 
 mod client;
 pub mod codec;
+#[cfg(shuttle)]
+pub mod conn_slot;
+#[cfg(all(not(shuttle), feature = "dsql"))]
+mod conn_slot;
+mod rt;
 mod store;
+
+#[cfg(shuttle)]
+pub use rt::shuttle_time;
 
 #[cfg(feature = "dsql")]
 pub mod dsql;

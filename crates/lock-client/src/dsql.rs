@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use aws_config::SdkConfig;
 use aws_sdk_dsql::auth_token::{AuthTokenGenerator, Config as TokenConfig};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 
 /// Where the test-hooks pause (`cfg(distributed_lock_test_hooks)`) stops a fenced transaction: it signals
 /// the first channel and waits on the second. Without that feature nothing
@@ -32,6 +32,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::Client;
 
 use crate::codec::{self, Raw};
+use crate::conn_slot::{Conn, ConnSlot};
 use crate::store::{CasOutcome, FencedOutcome, Store, StoreError, StoredRecord};
 use crate::FenceGuard;
 
@@ -42,92 +43,15 @@ pub struct DsqlStore {
     sdk: SdkConfig,
     role: String,
     table: String,
-    conn: Mutex<Slot>,
+    /// The one connection, and the IAM-and-TLS connect that replaces it.
+    conn: ConnSlot<Client>,
     /// How long `fenced` waits for the connection before giving up.
     fenced_wait: Duration,
-    /// After a failed connect, when the next may start (`Reconnect`).
-    reconnect: std::sync::Mutex<Reconnect>,
-    /// Test seam: replaces the IAM-and-TLS connect with a local one.
-    #[cfg(test)]
-    connector: Option<Connector>,
 }
 
-#[cfg(test)]
-type Connector = Arc<
-    dyn Fn() -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Client, StoreError>> + Send>,
-        > + Send
-        + Sync,
->;
-
-/// The store's one connection.
-/// Paces reconnects after a connect fails. A connect costs the server far
-/// more than a query (TLS, IAM authentication, a session), and the failures
-/// that are worth retrying (53300 too many connections, 57P03 cannot
-/// connect now) mean the server is short of exactly that. So after a failed
-/// connect, requests fail at once with the same error, without connecting,
-/// until a delay has passed: 100 ms doubled for each consecutive failure, up
-/// to 5 s, with equal jitter. A successful connect resets it. The driver's
-/// own retry backoff still applies on top.
-#[derive(Default)]
-struct Reconnect {
-    failures: u32,
-    not_before: Option<tokio::time::Instant>,
-    last: Option<StoreError>,
-}
-
-impl Reconnect {
-    const BASE: Duration = Duration::from_millis(100);
-    const MAX: Duration = Duration::from_secs(5);
-
-    /// The error to return instead of connecting, while backing off.
-    fn holding_off(&self, now: tokio::time::Instant) -> Option<StoreError> {
-        match (self.not_before, &self.last) {
-            (Some(t), Some(e)) if now < t => Some(match e {
-                StoreError::Fatal(m) => StoreError::Fatal(m.clone()),
-                StoreError::Transient(m) => StoreError::Transient(format!(
-                    "{m} (not reconnecting for {} ms after the failed connect)",
-                    (t - now).as_millis()
-                )),
-            }),
-            _ => None,
-        }
-    }
-
-    fn failed(&mut self, now: tokio::time::Instant, e: &StoreError) {
-        self.failures = self.failures.saturating_add(1);
-        let doublings = (self.failures - 1).min(16);
-        let d = Self::BASE.saturating_mul(1 << doublings).min(Self::MAX);
-        let ms = d.as_millis() as u64;
-        let jittered = ms / 2 + rand::random_range(0..=ms - ms / 2);
-        self.not_before = Some(now + Duration::from_millis(jittered));
-        self.last = Some(e.clone());
-    }
-
-    fn succeeded(&mut self) {
-        *self = Reconnect::default();
-    }
-}
-
-enum Slot {
-    Empty,
-    /// A connect running in its own task, so a request that is cancelled
-    /// while it waits (the driver's `rpc_timeout`) does not cancel it.
-    Connecting(tokio::task::JoinHandle<Result<Client, StoreError>>),
-    Ready(Client),
-}
-
-/// Clears the connection slot on drop unless the request finished.
-struct Discard<'a> {
-    conn: &'a mut Slot,
-    done: bool,
-}
-
-impl Drop for Discard<'_> {
-    fn drop(&mut self) {
-        if !self.done {
-            *self.conn = Slot::Empty;
-        }
+impl Conn for Client {
+    fn is_closed(&self) -> bool {
+        Client::is_closed(self)
     }
 }
 
@@ -333,34 +257,28 @@ impl DsqlStore {
         if !valid_identifier(&table) {
             return Err(format!("invalid table name {table:?}"));
         }
+        let (endpoint, region) = (endpoint.into(), region.into());
+        let (sdk_c, endpoint_c, region_c, role_c) =
+            (sdk.clone(), endpoint.clone(), region.clone(), role.clone());
         Ok(DsqlStore {
-            endpoint: endpoint.into(),
-            region: region.into(),
+            endpoint,
+            region,
             sdk,
             role,
             table,
-            conn: Mutex::new(Slot::Empty),
+            conn: ConnSlot::new(Arc::new(move || {
+                let (sdk, endpoint, region, role) = (
+                    sdk_c.clone(),
+                    endpoint_c.clone(),
+                    region_c.clone(),
+                    role_c.clone(),
+                );
+                // Bounded by the connect timeout, not by any one request's
+                // `rpc_timeout`: the slot runs it in its own task.
+                Box::pin(async move { connect(&sdk, &endpoint, &region, Login::Role(&role)).await })
+            })),
             fenced_wait: Duration::from_secs(5),
-            reconnect: std::sync::Mutex::default(),
-            #[cfg(test)]
-            connector: None,
         })
-    }
-
-    /// Starts a connect in its own task. It is bounded by the connect
-    /// timeout, not by any one request's `rpc_timeout`.
-    fn spawn_connect(&self) -> tokio::task::JoinHandle<Result<Client, StoreError>> {
-        #[cfg(test)]
-        if let Some(f) = &self.connector {
-            return tokio::spawn(f());
-        }
-        let (sdk, endpoint, region, role) = (
-            self.sdk.clone(),
-            self.endpoint.clone(),
-            self.region.clone(),
-            self.role.clone(),
-        );
-        tokio::spawn(async move { connect(&sdk, &endpoint, &region, Login::Role(&role)).await })
     }
 
     #[cfg(distributed_lock_test_hooks)]
@@ -374,87 +292,15 @@ impl DsqlStore {
         .await
     }
 
-    /// Runs `f` on a live connection, reconnecting if the old one closed.
-    ///
-    /// If this future is dropped before `f` finishes (the driver's
-    /// `rpc_timeout`, or a caller's), the connection is discarded: it may be
-    /// half-open, or still carry the unfinished request, and `is_closed()`
-    /// would not say so until TCP gives up. The next call reconnects. A
-    /// request abandoned this way is one the driver already treats as
-    /// `Unknown`.
-    ///
-    /// A reconnect runs in its own task. If the request waiting for it is
-    /// cancelled, the connect goes on, and the next request waits for the
-    /// same connect instead of starting a new one, so a connect slower than
-    /// `rpc_timeout` still completes and fills the slot.
-    ///
-    /// `wait` bounds the wait for the connection mutex (`None`: unbounded,
-    /// for callers the driver already times out). A request that gives up
-    /// there has sent nothing.
+    /// Runs `f` on the store's connection (`ConnSlot::with_conn`). `wait`
+    /// bounds the wait for the connection (`None`: unbounded, for callers
+    /// the driver already times out).
     async fn with_conn<T>(
         &self,
         wait: Option<Duration>,
         f: impl AsyncFnOnce(&mut Client) -> T,
     ) -> Result<T, StoreError> {
-        let mut guard = match wait {
-            // await-audit: bounded: only `read` and `cas` pass `None`, and the driver wraps both in rpc_timeout; `fenced` passes Some(fenced_wait) and is bounded below.
-            None => self.conn.lock().await,
-            Some(d) => tokio::time::timeout(d, self.conn.lock())
-                .await
-                .map_err(|_| {
-                    StoreError::Transient("timed out waiting for the connection".into())
-                })?,
-        };
-        if matches!(&*guard, Slot::Ready(c) if c.is_closed()) {
-            *guard = Slot::Empty;
-        }
-        if matches!(*guard, Slot::Empty) {
-            let held = self
-                .reconnect
-                .lock()
-                .unwrap()
-                .holding_off(tokio::time::Instant::now());
-            if let Some(e) = held {
-                return Err(e);
-            }
-            *guard = Slot::Connecting(self.spawn_connect());
-        }
-        let connected = match &mut *guard {
-            // Awaited by reference: dropping this future leaves the task
-            // and its handle in the slot.
-            // await-audit: task: the connect runs in its own spawned task, bounded by the 10 s connect timeout; this waits on its handle by reference.
-            Slot::Connecting(h) => Some(h.await),
-            _ => None,
-        };
-        match connected {
-            Some(Ok(Ok(c))) => {
-                self.reconnect.lock().unwrap().succeeded();
-                *guard = Slot::Ready(c);
-            }
-            Some(Ok(Err(e))) => {
-                *guard = Slot::Empty;
-                self.reconnect
-                    .lock()
-                    .unwrap()
-                    .failed(tokio::time::Instant::now(), &e);
-                return Err(e);
-            }
-            Some(Err(e)) => {
-                *guard = Slot::Empty;
-                return Err(StoreError::Transient(format!("connect task failed: {e}")));
-            }
-            None => {}
-        }
-        let mut slot = Discard {
-            conn: &mut guard,
-            done: false,
-        };
-        let Slot::Ready(client) = &mut *slot.conn else {
-            unreachable!("connected above");
-        };
-        let out = f(client).await;
-        slot.done = true;
-        Ok(out)
+        self.conn.with_conn(wait, f).await
     }
 
     async fn read_on(
@@ -899,13 +745,13 @@ mod tests {
             .ssl_mode(tokio_postgres::config::SslMode::Disable);
         let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(conn);
-        *store.conn.lock().await = Slot::Ready(client);
+        store.conn.install(client).await;
 
         // The driver bounds every request with rpc_timeout.
         let first = tokio::time::timeout(Duration::from_millis(300), store.read("k")).await;
         assert!(first.is_err(), "the silent server should not answer");
         assert!(
-            matches!(*store.conn.lock().await, Slot::Empty),
+            store.conn.is_empty().await,
             "the timed-out connection was kept"
         );
         // The next request reconnects (and fails at once, with no
@@ -956,7 +802,7 @@ mod tests {
             .ssl_mode(tokio_postgres::config::SslMode::Disable);
         let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(conn);
-        *store.conn.lock().await = Slot::Ready(client);
+        store.conn.install(client).await;
 
         let guard = FenceGuard {
             key: "k".into(),
@@ -1053,7 +899,7 @@ mod faults {
             .ssl_mode(tokio_postgres::config::SslMode::Disable);
         let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(conn);
-        *s.conn.lock().await = Slot::Ready(client);
+        s.conn.install(client).await;
         (s, log)
     }
 
@@ -1196,8 +1042,8 @@ mod faults {
             tokio::spawn(conn);
             Ok(client)
         };
-        s.connector = Some(Arc::new(move || Box::pin(connect())));
-        *s.conn.lock().await = Slot::Ready(connect().await.unwrap());
+        s.conn.set_connector(Arc::new(move || Box::pin(connect())));
+        s.conn.install(connect().await.unwrap()).await;
         (s, log)
     }
 
@@ -1255,10 +1101,7 @@ mod faults {
                     break;
                 }
                 let ctx = format!("{op} dropped at await {k}");
-                assert!(
-                    s.conn.try_lock().is_ok(),
-                    "{ctx}: the connection mutex is held"
-                );
+                assert!(s.conn.is_free(), "{ctx}: the connection mutex is held");
                 let read = tokio::time::timeout(Duration::from_secs(5), s.read("k"))
                     .await
                     .unwrap_or_else(|_| panic!("{ctx}: the next read hung"));
@@ -1295,7 +1138,7 @@ mod faults {
         let n = connects.clone();
         // Each connect takes over a second, as TLS and an IAM token can on a
         // slow network; every request is bounded at 300 ms.
-        s.connector = Some(Arc::new(move || {
+        s.conn.set_connector(Arc::new(move || {
             n.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -1341,7 +1184,7 @@ mod faults {
         let mut s = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks").unwrap();
         let connects = Arc::new(AtomicUsize::new(0));
         let n = connects.clone();
-        s.connector = Some(Arc::new(move || {
+        s.conn.set_connector(Arc::new(move || {
             n.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(StoreError::Transient("53300 too many connections".into())) })
         }));
@@ -1356,15 +1199,17 @@ mod faults {
         }
         assert_eq!(errors, 1_000, "every request fails, and stays transient");
         // Delays of 100, 200, ..., 3200 ms and then 5 s, each at least half
-        // that: at most 8 connects in 10 s.
+        // that: connects at the earliest at 0, 50, 150, 350, 750, 1550,
+        // 3150, 5650 and 8150 ms, so at most 9 in 10 s.
         let made = connects.load(Ordering::SeqCst);
-        assert!((3..=8).contains(&made), "{made} connects in 10 s");
+        assert!((3..=9).contains(&made), "{made} connects in 10 s");
     }
 
     #[test]
     fn the_reconnect_delay_doubles_and_a_success_resets_it() {
         let now = tokio::time::Instant::now();
         let e = StoreError::Transient("57P03 cannot connect now".into());
+        use crate::conn_slot::Reconnect;
         let mut r = Reconnect::default();
         let mut delays = vec![];
         for _ in 0..8 {

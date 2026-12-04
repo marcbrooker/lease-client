@@ -1,8 +1,8 @@
 //! The abstract store interface (spec 1.3) and an in-memory implementation.
 
+use crate::rt::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Mutex;
 
 use lock_core::Record;
 

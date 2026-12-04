@@ -50,6 +50,11 @@ webpki-roots = { version = "1.0", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["time"] }
 
+# The Shuttle build (`--cfg shuttle`, scripts/shuttle.sh) only; see src/rt.rs.
+[target.'cfg(shuttle)'.dependencies]
+shuttle = "0.9.11"
+futures = "0.3.34"
+
 [dev-dependencies]
 tokio = { version = "1.54", features = ["full", "test-util"] }
 proptest = "1.12"
@@ -57,4 +62,4 @@ serde_json = "1"
 
 [lints.rust]
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(distributed_lock_test_hooks)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(distributed_lock_test_hooks)', 'cfg(shuttle)'] }

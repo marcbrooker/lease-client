@@ -9,12 +9,11 @@
 //! happened, and nonces must be fresh.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::rt::{self, mpsc, oneshot, watch, Instant, Mutex};
 use lock_core::{Command, Event, Record, State};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::Instant;
 
 use crate::store::{CasOutcome, Store, StoreError, StoredRecord};
 
@@ -354,7 +353,7 @@ impl Clock {
     async fn sleep_until(&self, t: u64) {
         let ahead_local = t.saturating_sub(self.now()) as i128;
         let real_ms = ahead_local * 1_000_000 / (1_000_000 + self.rate_ppm as i128);
-        tokio::time::sleep(Duration::from_millis(real_ms.max(1) as u64)).await;
+        rt::sleep(Duration::from_millis(real_ms.max(1) as u64)).await;
     }
 }
 
@@ -562,27 +561,25 @@ impl<S: Store> Driver<S> {
         deadline: Option<u64>,
     ) -> Result<Option<Event>, Error> {
         match cmd {
-            Command::Read => {
-                match tokio::time::timeout(self.cfg.rpc_timeout, self.store.read(key)).await {
-                    Ok(Ok(r)) => {
-                        self.note(true);
-                        Ok(Some(Event::ReadDone(self.check_lease(&r)?)))
-                    }
-                    Ok(Err(StoreError::Fatal(e))) => Err(Error::Store(e)),
-                    Ok(Err(StoreError::Transient(_))) | Err(_) => {
-                        self.note(false);
-                        self.backoff(deadline).await;
-                        Ok(Some(Event::ReadFailed))
-                    }
+            Command::Read => match rt::timeout(self.cfg.rpc_timeout, self.store.read(key)).await {
+                Ok(Ok(r)) => {
+                    self.note(true);
+                    Ok(Some(Event::ReadDone(self.check_lease(&r)?)))
                 }
-            }
+                Ok(Err(StoreError::Fatal(e))) => Err(Error::Store(e)),
+                Ok(Err(StoreError::Transient(_))) | Err(_) => {
+                    self.note(false);
+                    self.backoff(deadline).await;
+                    Ok(Some(Event::ReadFailed))
+                }
+            },
             Command::Cas { expect, new } => {
                 let stored = StoredRecord {
                     record: new,
                     lease_ms: self.core.lease,
                 };
                 let fut = self.store.cas(key, expect, stored);
-                match tokio::time::timeout(self.cfg.rpc_timeout, fut).await {
+                match rt::timeout(self.cfg.rpc_timeout, fut).await {
                     Ok(CasOutcome::Ok) => {
                         self.note(true);
                         Ok(Some(Event::CasOk))
@@ -829,7 +826,7 @@ impl<S: Store> LockClient<S> {
     /// Reads the lock record without acquiring it, within `rpc_timeout`.
     pub async fn read(&self, key: &str) -> Result<Option<StoredRecord>, Error> {
         let read = self.driver.store.read(key);
-        match tokio::time::timeout(self.driver.cfg.rpc_timeout, read).await {
+        match rt::timeout(self.driver.cfg.rpc_timeout, read).await {
             Ok(Ok(r)) => Ok(r),
             Ok(Err(StoreError::Fatal(e)) | Err(StoreError::Transient(e))) => Err(Error::Store(e)),
             Err(_) => Err(Error::Store(format!(
@@ -902,7 +899,7 @@ pub struct Lease {
     shared: Arc<Shared>,
     release_tx: mpsc::Sender<oneshot::Sender<Result<(), Error>>>,
     status: watch::Receiver<LeaseStatus>,
-    task: tokio::task::JoinHandle<()>,
+    task: rt::JoinHandle<()>,
     /// Frees the key for this client's next `acquire` when the `Lease` goes.
     _claim: Claim,
 }
@@ -921,7 +918,7 @@ impl Lease {
         shared.set(s);
         let (release_tx, release_rx) = mpsc::channel(1);
         let (status_tx, status) = watch::channel(LeaseStatus::Held);
-        let task = tokio::spawn(holder_task(
+        let task = rt::spawn(holder_task(
             driver.clone(),
             key.to_string(),
             shared.clone(),
@@ -1099,7 +1096,7 @@ async fn holder_task<S: Store>(
         // the release while it is out.
         let mut ev = tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(next_beat) => {
+            _ = rt::sleep_until(next_beat) => {
                 // Heartbeats missed while an earlier one was being
                 // resolved are not made up in a burst: this one goes out
                 // now, and the next a period from now.

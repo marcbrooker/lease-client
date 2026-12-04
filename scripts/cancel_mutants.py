@@ -8,12 +8,15 @@ cannot see that mistake. The baseline must pass first.
     python3 scripts/cancel_mutants.py [--only NAME]
 
 Each mutant edits a source file in place and restores it afterwards (also on
-Ctrl-C). Do not edit the client crate while it runs. About 5 minutes.
+Ctrl-C). Do not edit the client crate while it runs. About 10 minutes. The
+Shuttle mutants run tests/shuttle.rs in the Shuttle build
+(`SHUTTLE_ITERATIONS`, default 1000 here).
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import subprocess
 import sys
@@ -24,6 +27,8 @@ SRC = ROOT / "crates/lock-client/src"
 
 CANCEL = ["--test", "cancellation", "--test", "cancellation_prop"]
 LIB = ["--lib"]
+# tests/shuttle.rs, in the Shuttle build (see run_shuttle).
+SHUTTLE = ["--release", "--test", "shuttle"]
 
 # name, file, old text, new text, test selection, what it breaks
 MUTANTS = [
@@ -42,15 +47,49 @@ MUTANTS = [
      ".unwrap()", LIB, "dropping a Claim panics on a poisoned set"),
     ("fenced-unbounded", "dsql.rs", ".with_conn(Some(self.fenced_wait), async",
      ".with_conn(None, async", LIB, "fenced waits for the connection with no timeout"),
-    ("connection-kept-after-drop", "dsql.rs", "*self.conn = Slot::Empty;", "();",
+    ("connection-kept-after-drop", "conn_slot.rs", "*self.conn = Slot::Empty;", "();",
      LIB, "a dropped request leaves its connection in the slot"),
+    # Races only the Shuttle tests can see.
+    ("lease-not-aborted-shuttle", "client.rs", "self.task.abort();", "let _ = &self.task;",
+     SHUTTLE, "a dropped Lease keeps renewing (Shuttle)"),
+    ("claim-never-freed-shuttle", "client.rs", ".remove(&self.key);", ".get(&self.key);",
+     SHUTTLE, "a key stays in use after concurrent acquires end (Shuttle)"),
+    ("idle-state-not-published", "client.rs",
+     "            shared.set(s);\n            let perform",
+     "            if !matches!(s, State::Idle) {\n                shared.set(s);\n            }\n            let perform",
+     SHUTTLE, "a session that ended keeps its guard"),
+    ("failed-before-idle", "client.rs",
+     "        shared.set(State::Idle);\n        let _ = status.send(LeaseStatus::Failed(e.to_string()));",
+     "        let _ = status.send(LeaseStatus::Failed(e.to_string()));\n        shared.set(State::Idle);",
+     SHUTTLE, "status says Failed while the guard is still out"),
+    ("connection-kept-after-drop-shuttle", "conn_slot.rs", "*self.conn = Slot::Empty;", "();",
+     SHUTTLE, "a connection is reused after its request was dropped (Shuttle)"),
+    ("connect-not-shared", "conn_slot.rs", "Slot::Connecting(h) => Some(h.await),",
+     "Slot::Connecting(_) => Some(match std::mem::replace(&mut *guard, Slot::Empty) "
+     "{ Slot::Connecting(h) => h.await, _ => unreachable!() }),",
+     SHUTTLE, "a cancelled request's connect is lost, and the next starts another"),
 ]
 
 
 def cargo(args: list[str]) -> tuple[int, str]:
+    if args is SHUTTLE:
+        return run_shuttle()
     p = subprocess.run(
         ["cargo", "test", "-q", "-p", "distributed-lock-client", "--all-features", *args],
         cwd=ROOT, capture_output=True, text=True, timeout=900,
+    )
+    return p.returncode, p.stdout + p.stderr
+
+
+def run_shuttle() -> tuple[int, str]:
+    """tests/shuttle.rs in the Shuttle build, as scripts/shuttle.sh runs it."""
+    env = dict(os.environ,
+               RUSTFLAGS="--cfg distributed_lock_test_hooks --cfg shuttle",
+               SHUTTLE_ITERATIONS=os.environ.get("SHUTTLE_ITERATIONS", "1000"))
+    p = subprocess.run(
+        ["cargo", "test", "-q", "-p", "distributed-lock-client", "--target-dir",
+         str(ROOT / "target/shuttle"), *SHUTTLE],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=1800,
     )
     return p.returncode, p.stdout + p.stderr
 
@@ -65,13 +104,13 @@ def main() -> int:
         global CANCEL, MUTANTS
         CANCEL = ["--test", "cancellation_prop"]
         MUTANTS = [(n, f, o, w, CANCEL, d) for n, f, o, w, sel, d in MUTANTS
-                   if sel is not LIB and n != "stale-held-status"]
+                   if sel is not LIB and sel is not SHUTTLE and n != "stale-held-status"]
     mutants = [m for m in MUTANTS if not a.only or m[0] == a.only]
     if not mutants:
         print(f"no mutant named {a.only}", file=sys.stderr)
         return 2
 
-    for sel in (CANCEL, LIB):
+    for sel in (CANCEL, LIB, SHUTTLE):
         rc, out = cargo(sel)
         if rc != 0:
             print(f"baseline fails ({' '.join(sel)}):\n{out[-2000:]}", file=sys.stderr)
