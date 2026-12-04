@@ -437,3 +437,187 @@ async fn acquire_stays_bounded_when_another_acquire_holds_the_store_connection()
     );
     assert!(starved > 0, "no await point left the connection held");
 }
+
+/// A store that gives up the scheduler before and after each operation, and
+/// once armed, tells the test the moment its `target`-th yield (counting from
+/// arming) is reached. The test then runs before the store call resumes, so
+/// it can drop the lease with the holder task exactly there.
+struct GateStore {
+    inner: Arc<MemStore>,
+    armed: std::sync::atomic::AtomicBool,
+    count: std::sync::atomic::AtomicUsize,
+    target: usize,
+    reached: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl GateStore {
+    async fn gate(&self) {
+        use std::sync::atomic::Ordering;
+        if self.armed.load(Ordering::SeqCst) {
+            let n = self.count.fetch_add(1, Ordering::SeqCst);
+            if n == self.target {
+                if let Some(tx) = self.reached.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// `Store` is not ours to implement for `Arc`.
+struct GateHandle(Arc<GateStore>);
+
+impl Store for GateHandle {
+    async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
+        self.0.gate().await;
+        let r = self.0.inner.read(key).await;
+        self.0.gate().await;
+        r
+    }
+
+    async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
+        self.0.gate().await;
+        let r = self.0.inner.cas(key, expect, new).await;
+        self.0.gate().await;
+        r
+    }
+}
+
+/// Acquires with client `a` (owner 1) on a gated store, waits until the
+/// holder task has reached its `k`-th store await, and drops the lease there.
+/// Returns the store, a second client `b` on the same record, and the time of
+/// the drop.
+async fn drop_lease_at(k: usize) -> (Arc<MemStore>, LockClient<YieldStore>, Instant) {
+    use std::sync::atomic::Ordering;
+    let inner = Arc::new(MemStore::new());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let gate = Arc::new(GateStore {
+        inner: inner.clone(),
+        armed: false.into(),
+        count: 0.into(),
+        target: k,
+        reached: Some(tx).into(),
+    });
+    let a = LockClient::with_owner(GateHandle(gate.clone()), cfg(), 1)
+        .unwrap()
+        .with_tokio_clock();
+    let b = LockClient::with_owner(YieldStore(inner.clone()), cfg(), 2)
+        .unwrap()
+        .with_tokio_clock();
+    let lease = a
+        .acquire("k", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    gate.armed.store(true, Ordering::SeqCst);
+    // Time passes until the holder's heartbeats reach the k-th await.
+    tokio::time::timeout(Duration::from_secs(600), rx)
+        .await
+        .unwrap_or_else(|_| panic!("holder never reached store await {k}"))
+        .unwrap();
+    drop(lease);
+    let at = Instant::now();
+    (inner, b, at)
+}
+
+/// More store awaits than a few heartbeats make: each heartbeat is a write
+/// (two awaits), and a few cycles cover reads, resolutions and timers.
+const HOLDER_AWAITS: usize = 40;
+
+/// A `Lease` dropped with its holder task at every store await (before a
+/// heartbeat is sent, with it applied and unanswered, between heartbeats):
+/// the next client takes over within the bound, with a larger fence.
+#[tokio::test(start_paused = true)]
+async fn lease_dropped_at_every_holder_await_leaves_the_lock_recoverable() {
+    for k in 0..HOLDER_AWAITS {
+        let (inner, b, since) = drop_lease_at(k).await;
+        let fence = fence_of(&inner);
+        let lease = b
+            .acquire("k", Duration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("lease dropped at await {k}: b did not take over"));
+        let waited = since.elapsed();
+        assert!(
+            waited <= takeover_bound(&cfg()),
+            "lease dropped at await {k}: takeover took {waited:?}"
+        );
+        assert!(lease.fence() > fence, "lease dropped at await {k}: fence");
+        assert!(lease.is_valid());
+    }
+}
+
+/// After the drop, nothing keeps renewing, and no request the holder had in
+/// flight is applied afterwards: the record is exactly as it was at the drop.
+#[tokio::test(start_paused = true)]
+async fn lease_dropped_at_every_holder_await_stops_renewing() {
+    for k in 0..HOLDER_AWAITS {
+        let (inner, _b, _) = drop_lease_at(k).await;
+        // Nothing at all lands after the drop: an operation the holder had
+        // not yet applied is cancelled with its task, not finished.
+        let settled = inner.get("k");
+        tokio::time::sleep(3 * cfg().lease).await;
+        assert_eq!(
+            inner.get("k"),
+            settled,
+            "lease dropped at await {k}: the record kept changing"
+        );
+    }
+}
+
+/// The runtime shuts down with a lease held: every task is dropped at once,
+/// the holder's among them. The `Lease` outlives it. It must not claim to
+/// be held, and dropping it must be harmless; another client, in a new
+/// runtime, takes the lock after one lease.
+#[test]
+fn runtime_shutdown_with_a_lease_held() {
+    let store = Arc::new(MemStore::new());
+    let rt = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let rt1 = rt();
+    let a = LockClient::with_owner(store.clone(), cfg(), 1)
+        .unwrap()
+        .with_tokio_clock();
+    let mut lease = rt1.block_on(async {
+        let lease = a
+            .acquire("k", Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await; // a heartbeat or two
+        lease
+    });
+    drop(rt1);
+
+    // No task renews it any more, and the lease says so.
+    assert!(
+        matches!(lease.status(), LeaseStatus::Failed(_)),
+        "status after shutdown: {:?}",
+        lease.status()
+    );
+    let rt2 = rt();
+    let status = rt2.block_on(lease.wait_lost());
+    assert!(matches!(status, LeaseStatus::Failed(_)), "{status:?}");
+    drop(lease); // harmless
+
+    let fence = store.get("k").unwrap().record.fence;
+    let b = LockClient::with_owner(store.clone(), cfg(), 2)
+        .unwrap()
+        .with_tokio_clock();
+    rt2.block_on(async {
+        let start = Instant::now();
+        let l = b
+            .acquire("k", Duration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(start.elapsed() >= cfg().lease - Duration::from_secs(1));
+        assert!(l.fence() > fence);
+    });
+}

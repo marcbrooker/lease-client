@@ -658,7 +658,13 @@ struct Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.active.lock().unwrap().remove(&self.key);
+        // A drop must not panic: it may run while another panic unwinds,
+        // which would abort the process. The set holds plain strings, so a
+        // poisoned lock still holds a usable set.
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -967,8 +973,15 @@ impl Lease {
         })
     }
 
+    /// The renewal task's state. If the task stopped without reporting (its
+    /// runtime was shut down, or it was aborted), the lease is no longer
+    /// renewed, so this is `Failed` and not a stale `Held`.
     pub fn status(&self) -> LeaseStatus {
-        self.status.borrow().clone()
+        let s = self.status.borrow().clone();
+        if s == LeaseStatus::Held && self.task.is_finished() {
+            return LeaseStatus::Failed("the lease's renewal task stopped".into());
+        }
+        s
     }
 
     /// Waits until the status changes from `Held`.
@@ -1186,6 +1199,26 @@ async fn holder_task<S: Store>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_claim_does_not_panic_on_a_poisoned_set() {
+        let active: Active = Arc::default();
+        active.lock().unwrap().insert("k".to_string());
+        let a = active.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = a.lock().unwrap();
+            panic!("poison the set");
+        })
+        .join();
+        assert!(active.is_poisoned());
+        let claim = Claim {
+            active: active.clone(),
+            key: "k".into(),
+        };
+        drop(claim);
+        let set = active.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!set.contains("k"), "the key was not freed");
+    }
 
     #[test]
     fn the_raw_clock_follows_real_time() {

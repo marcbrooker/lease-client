@@ -1171,6 +1171,118 @@ mod faults {
         }
     }
 
+    /// A store connected to the fake server whose reconnects also go to the
+    /// fake server, so a dropped request (which discards the connection)
+    /// is followed by a working one.
+    async fn reconnecting_store(
+        script: impl Fn(&str, bool) -> Answer + Send + Sync + 'static,
+    ) -> (DsqlStore, Log) {
+        let (port, log) = start(Arc::new(script)).await;
+        let sdk = SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let mut s = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks").unwrap();
+        let connect = move || async move {
+            let mut cfg = tokio_postgres::Config::new();
+            cfg.host("127.0.0.1")
+                .port(port)
+                .user("lock_client")
+                .dbname("postgres")
+                .ssl_mode(tokio_postgres::config::SslMode::Disable);
+            let (client, conn) = cfg
+                .connect(tokio_postgres::NoTls)
+                .await
+                .map_err(|e| StoreError::Transient(e.to_string()))?;
+            tokio::spawn(conn);
+            Ok(client)
+        };
+        s.connector = Some(Arc::new(move || Box::pin(connect())));
+        *s.conn.lock().await = Slot::Ready(connect().await.unwrap());
+        (s, log)
+    }
+
+    /// Polls `fut` until it completes (`Some`) or has returned `Pending` `k`
+    /// times (`None`), leaving it where it stopped.
+    async fn advance<F: std::future::Future>(
+        mut fut: std::pin::Pin<&mut F>,
+        k: usize,
+    ) -> Option<F::Output> {
+        let mut pendings = 0;
+        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+            std::task::Poll::Pending => {
+                pendings += 1;
+                if pendings >= k {
+                    std::task::Poll::Ready(None)
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    /// `cas`, `read` and `fenced` dropped at every await they have (the
+    /// connection mutex, the connect, the transaction's round trips, the
+    /// commit): the connection mutex is free, the next requests complete
+    /// on a fresh connection, and no more transactions commit than were
+    /// started.
+    #[tokio::test]
+    async fn dropped_at_every_await_leaves_the_store_usable() {
+        let guard = FenceGuard {
+            key: "k".into(),
+            owner: ME,
+            fence: 3,
+        };
+        for op in ["cas", "read", "fenced"] {
+            let mut completed = false;
+            for k in 1..300 {
+                let (s, log) =
+                    reconnecting_store(by_kind(Answer::Count(1), row(stored(ME, 3, 7, false))))
+                        .await;
+                let done = {
+                    let fut = async {
+                        match op {
+                            "cas" => drop(s.cas("k", Some(7), heartbeat()).await),
+                            "read" => drop(s.read("k").await),
+                            _ => drop(s.fenced(&guard, &[]).await),
+                        }
+                    };
+                    advance(std::pin::pin!(fut), k).await.is_some()
+                };
+                if done {
+                    completed = true;
+                    break;
+                }
+                let ctx = format!("{op} dropped at await {k}");
+                assert!(
+                    s.conn.try_lock().is_ok(),
+                    "{ctx}: the connection mutex is held"
+                );
+                let read = tokio::time::timeout(Duration::from_secs(5), s.read("k"))
+                    .await
+                    .unwrap_or_else(|_| panic!("{ctx}: the next read hung"));
+                assert!(matches!(read, Ok(Some(_))), "{ctx}: next read {read:?}");
+                let next = tokio::time::timeout(Duration::from_secs(5), s.fenced(&guard, &[]))
+                    .await
+                    .unwrap_or_else(|_| panic!("{ctx}: the next fenced call hung"));
+                assert_eq!(next, FencedOutcome::Applied, "{ctx}");
+                let commits = log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|q| q.to_uppercase().starts_with("COMMIT"))
+                    .count();
+                let started = 1 + usize::from(op == "fenced");
+                assert!(
+                    commits <= started,
+                    "{ctx}: {commits} commits for {started} fenced calls"
+                );
+            }
+            assert!(completed, "{op} never completed within 300 awaits");
+        }
+    }
+
     #[tokio::test]
     async fn a_connect_slower_than_rpc_timeout_still_completes() {
         use std::sync::atomic::{AtomicUsize, Ordering};

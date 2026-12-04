@@ -774,6 +774,19 @@ produces a counterexample:
   `acquire` stays bounded behind another that holds a one-connection store,
   and DSQL's `fenced` bounds its wait for the connection
   (`with_fenced_wait`).
+- **More drops** (`tests/cancellation.rs`, `src/dsql.rs`). A `Lease` is
+  dropped with its holder task at each store await: the next client takes
+  over within the bound, and nothing the holder had in flight lands after the
+  drop. The DSQL store's `cas`, `read` and `fenced` are dropped at every await
+  against the scripted Postgres server: the connection mutex is free, the
+  next requests complete on a fresh connection, and no more transactions
+  commit than were started. A runtime shut down with a lease held leaves a
+  `Lease` that reports `Failed`, not a stale `Held`. Dropping a `Claim` does
+  not panic on a poisoned set.
+- **Mutants of the client** (`python3 scripts/cancel_mutants.py`, about 5
+  minutes). Each of seven one-line breaks of a cancellation rule (a key never
+  freed, a `Lease` not aborted, a dead lease returned, `fenced` unbounded,
+  and so on) must make a named test fail; all are caught.
 - **Cancel faults in the simulation** (`RunOptions::cancels`, `docs/simulation.md`).
   Clients drop `acquire` and `release` at random points and acquire again
   with the same owner id. P1 to P3 hold, and the model monitor replays the
