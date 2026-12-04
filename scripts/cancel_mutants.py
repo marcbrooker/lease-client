@@ -22,7 +22,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "crates/lock-client/src"
 
-CANCEL = ["--test", "cancellation"]
+CANCEL = ["--test", "cancellation", "--test", "cancellation_prop"]
 LIB = ["--lib"]
 
 # name, file, old text, new text, test selection, what it breaks
@@ -58,7 +58,14 @@ def cargo(args: list[str]) -> tuple[int, str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--only", help="run one mutant by name")
+    ap.add_argument("--prop-only", action="store_true",
+                    help="run only the random-sequence test against the mutants of client.rs")
     a = ap.parse_args()
+    if a.prop_only:
+        global CANCEL, MUTANTS
+        CANCEL = ["--test", "cancellation_prop"]
+        MUTANTS = [(n, f, o, w, CANCEL, d) for n, f, o, w, sel, d in MUTANTS
+                   if sel is not LIB and n != "stale-held-status"]
     mutants = [m for m in MUTANTS if not a.only or m[0] == a.only]
     if not mutants:
         print(f"no mutant named {a.only}", file=sys.stderr)

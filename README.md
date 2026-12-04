@@ -783,10 +783,24 @@ produces a counterexample:
   commit than were started. A runtime shut down with a lease held leaves a
   `Lease` that reports `Failed`, not a stale `Held`. Dropping a `Claim` does
   not panic on a poisoned set.
+- **Random operation sequences** (`tests/cancellation_prop.rs`, proptest).
+  Three clients share one lock. A sequence of up to 80 operations starts,
+  polls, drops and starves `acquire` calls, releases leases (finishing or
+  dropping the call part-way), drops leases, lets background tasks run a few
+  awaits, lets time pass, and makes the store answer `Unknown` to a write
+  (applied or not) or fail a read. After every operation at most one client
+  holds a valid lease, the store names that client at its fence (P1), every
+  lease is handed out valid with a larger fence than any before (P2), and a
+  second session on a key in use gets `KeyInUse`. At the end a fresh client
+  must take the lock within the takeover bound. `PROPTEST_CASES=n` sets the
+  number of sequences (default 256; 100,000 pass in about 10 s in release
+  mode), and the test fails if the sequences never reached dropped
+  acquires, starved acquires, dropped releases or dropped leases.
 - **Mutants of the client** (`python3 scripts/cancel_mutants.py`, about 5
   minutes). Each of seven one-line breaks of a cancellation rule (a key never
   freed, a `Lease` not aborted, a dead lease returned, `fenced` unbounded,
-  and so on) must make a named test fail; all are caught.
+  and so on) must make a test fail; all are caught (`--prop-only` runs just the random
+  sequences, which catch three of them).
 - **Cancel faults in the simulation** (`RunOptions::cancels`, `docs/simulation.md`).
   Clients drop `acquire` and `release` at random points and acquire again
   with the same owner id. P1 to P3 hold, and the model monitor replays the
