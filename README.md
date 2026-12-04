@@ -341,6 +341,7 @@ that matches what you changed.
 | `verification/veil/LockClient/Protocol.lean` | `./scripts/check-veil.sh` (about 13.5 GiB), then `./scripts/check-refinement.sh` | The gate fails unless all nine checks give their `-- expect:` result; the refinement imports the model and proves the P2/P3 invariant on it, so it fails unless every clause is proved for every action (`python3 scripts/check-veil-invariants.py` runs that part alone). A new check needs an `-- expect:` line |
 | `verification/aeneas` or `verification/refinement` proofs | `./scripts/verify-aeneas.sh` or `./scripts/check-refinement.sh` | |
 | `crates/lock-client/src/client.rs` (the driver) | `LOCK_SIM_SEEDS=200 cargo test -p lock-sim --release`, then `LOCK_SIM_SEEDS=200 cargo test -p lock-sim --release --test monitor -- --ignored` | The proofs do not cover the driver; the simulation does, and the monitor checks its runs against the Veil model (needs `scripts/build-veil-oracle.sh` once, and again after the model changes) |
+| `crates/lock-client/src/client.rs`, `rt.rs` or `conn_slot.rs` | `scripts/shuttle.sh` (about 15 s), and `python3 scripts/cancel_mutants.py` (about 10 minutes) after changing a test | The Shuttle tests explore the driver's interleavings across tasks; the mutants check the cancellation tests still see the mistakes they are for |
 | `crates/lock-sim/src/monitor.rs`, or `Relation.lean` | `scripts/check-monitor-relation.sh` | The monitor's copy of `R`, `E` and `CmdR` must agree with the proof's |
 | A backend or the codec | The conformance tests against the real services (below) | The simulation uses an in-memory store |
 
@@ -796,8 +797,38 @@ produces a counterexample:
   number of sequences (default 256; 100,000 pass in about 10 s in release
   mode), and the test fails if the sequences never reached dropped
   acquires, starved acquires, dropped releases or dropped leases.
+- **Interleavings across tasks, with Shuttle** (`tests/shuttle.rs`,
+  `scripts/shuttle.sh`). The other tests run on one thread. These run the
+  client on Shuttle's executor (`--cfg shuttle`, which swaps tokio, the
+  locks and the channels in `src/rt.rs` for Shuttle's, with a virtual clock
+  that moves only when a task sleeps), under Shuttle's random and PCT
+  schedulers, 20,000 schedules each per test. The public API does not
+  change, and normal builds are as before. Five tests:
+  - another task reads a `Lease` while its holder task heartbeats, the store
+    faults (including fatal errors) and a second client steals the lock:
+    once the status leaves `Held`, the guard is gone for good, a guard
+    carries the lease's fence, and two leases read at one instant are
+    never both valid (P1);
+  - `release` on one task races the heartbeat, a theft or the lease running
+    out: it always returns, and with no fault or timeout an `Ok` leaves the
+    record released or no longer this session's;
+  - a `Lease` dropped while its holder is mid-heartbeat: at most one write it
+    had started lands afterwards, and another client takes the lock with a
+    larger fence;
+  - two tasks acquire one key on one client, either cancelled part-way: at
+    most one lease, and the key is free once both end;
+  - the DSQL store's connection slot (`src/conn_slot.rs`, the slot logic
+    without the database), shared by requests that are cancelled, bounded,
+    or meet slow, failing and closing connects: one request on the
+    connection at a time, a connection whose request was dropped is never
+    used again, at most one connect at a time, hold-off only after a failed
+    connect, and the slot free at the end.
+
+  Each test also fails if its schedules never reached the case it is
+  about. One of the mutants below (`failed-before-idle`: the status says
+  `Failed` before the guard is withdrawn) is caught only by these tests.
 - **Mutants of the client** (`python3 scripts/cancel_mutants.py`, about 5
-  minutes). Each of seven one-line breaks of a cancellation rule (a key never
+  minutes). Each of thirteen one-line breaks of a cancellation rule (a key never
   freed, a `Lease` not aborted, a dead lease returned, `fenced` unbounded,
   and so on) must make a test fail; all are caught (`--prop-only` runs just the random
   sequences, which catch three of them).
