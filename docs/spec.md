@@ -83,9 +83,11 @@ denied access, a record that does not decode).
 - `read` is linearizable.
 - `cas` applies `new` atomically if and only if the record's current version
   equals `expect` (or the record is absent and `expect` is `Absent`). It is
-  linearizable. `Conflict` means the write was definitely not applied and
-  carries the record as it was when the condition failed. `Unknown` means the
-  write may or may not have been applied, now or at any later time.
+  linearizable. `Conflict` means the condition failed and carries the record
+  as it was then; an earlier attempt of the same call may have applied the
+  write, and then that record is the write itself or a later one (1.4).
+  `Unknown` means the write may or may not have been applied, now or at any
+  later time.
 - `fenced` applies `ops` to other rows in the same store atomically with a
   check that the lock record still names the guard's owner and fence and is
   not released (`Rejected` otherwise). It is serializable with respect to
@@ -110,6 +112,49 @@ rejected for its condition whose `ALL_OLD` record satisfies the condition.
 A `Conflict` must mean the condition failed: the refinement assumes it of
 every `CasConflict` (its hypothesis `E`). Both adapters make the choice
 with `lock_core::condition_holds`, proved in Lean (`condition_holds_spec`).
+
+### 1.4 What each outcome promises (the adapter contract)
+
+One call of `cas` or `fenced` can reach the store more than once: the AWS
+SDK retries a DynamoDB request on its own, and a DSQL statement can fail
+after its commit. Say the call's write was **applied** if any of those
+attempts took effect. Each outcome then promises:
+
+| Call | Outcome | Promise |
+|---|---|---|
+| `cas` | `Ok` | applied |
+| `cas` | `Conflict(r)` | the condition fails against `r`, which was the record when the call last saw it; if the write was applied, it was applied before that, so `r` is the write itself or a later record (the core recognises its own write by the writer nonce, 3.4) |
+| `cas` | `Fatal` | not applied |
+| `cas` | `Unknown` | nothing |
+| `fenced` | `Applied` | applied |
+| `fenced` | `Rejected`, `Retry`, `Fatal` | not applied |
+| `fenced` | `Unknown` | nothing |
+
+In every case a call's write is applied at most once: a `cas` retry fails
+its version condition against its own write, and a DynamoDB transaction
+retry carries the first attempt's `ClientRequestToken`.
+
+So a definite "not applied" (`Fatal`, `Retry`, `Rejected`) needs every
+attempt to be known not to have applied. On DynamoDB that holds only when the
+SDK sent the request once: after a retry, an error on the last attempt says
+nothing about the attempts before it, and the outcome is `Unknown` (issue
+#2). On DSQL, a server error on an autocommit `cas` statement other than an
+OCC abort (`40001`) can come after the commit, so `cas` reads the record
+back; if that read fails, the outcome is `Unknown`, not the read's error.
+
+The tests check this contract for every combination of answers the
+adapters can get, against a fake store that knows the truth:
+`every_cas_outcome_keeps_its_promise` and
+`every_fenced_outcome_keeps_its_promise`, in
+`crates/lock-client/tests/dynamodb_faults.rs` (every sequence of three SDK
+attempts, each answered normally, applied then 500, applied then a dropped
+connection, throttled, 500, denied, dropped, or for `fenced` cancelled) and
+in `crates/lock-client/src/dsql_contract.rs` (every answer to each statement:
+the write and its re-read, or `BEGIN`, the lock row, the caller's statement,
+`COMMIT` and `ROLLBACK`). Both reach every outcome, including `Unknown` and
+`Conflict` for a write that was applied. They found issue #2, and a DSQL
+`cas` that reported `Fatal` for an applied write when its re-read was
+denied.
 
 ## 2. Properties
 

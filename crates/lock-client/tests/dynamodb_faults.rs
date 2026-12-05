@@ -799,7 +799,9 @@ async fn every_cas_outcome_keeps_its_promise() {
     let starts = [(None, None), (Some(other), Some(3)), (Some(newer), Some(3))];
     let mut seen = Seen::default();
     for (start, expect) in starts {
-        let new = record(1, 4, expect.map_or(1, |v| v + 1), 5);
+        // A valid record: its fence is at most its version (P10).
+        let v = expect.map_or(1, |v| v + 1);
+        let new = record(1, v, v, 5);
         for answers in sequences(&CAS_ANSWERS) {
             let state = Arc::new(Mutex::new(Fake {
                 answers: answers.clone(),

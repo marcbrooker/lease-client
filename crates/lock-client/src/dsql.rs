@@ -602,21 +602,33 @@ impl Store for DsqlStore {
                         .await
                     }
                 };
-                let why = match applied {
+                // `certain`: the write certainly did not apply (no row
+                // matched, or an OCC abort). Any other server error on an
+                // autocommit statement can come after the commit (40003
+                // completion unknown, an internal error), so only the
+                // re-read can tell, and without it the outcome is Unknown.
+                let (why, certain) = match applied {
                     Ok(1) => return CasOutcome::Ok,
-                    Ok(_) => "the condition failed".to_string(),
+                    Ok(_) => ("the condition failed".to_string(), true),
                     Err(e) => match classify(&e) {
-                        Failure::NotApplied(m) => m,
+                        Failure::NotApplied(m) => {
+                            (m, e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE))
+                        }
                         Failure::Unknown(m) => return CasOutcome::Unknown(m),
                         Failure::Fatal(m) => return CasOutcome::Fatal(m),
                     },
                 };
                 match Self::read_on(c, &table, key).await {
+                    // Our own write, if it landed, fails the condition, and
+                    // the Conflict carries it (spec 1.4).
                     Ok(cur) => not_applied(expect, cur, why),
-                    // The write certainly failed, but without the current
-                    // record the core must resolve it as Unknown.
+                    // Without the current record the core must resolve it
+                    // as Unknown.
                     Err(StoreError::Transient(m)) => CasOutcome::Unknown(m),
-                    Err(StoreError::Fatal(m)) => CasOutcome::Fatal(m),
+                    Err(StoreError::Fatal(m)) if certain => CasOutcome::Fatal(m),
+                    Err(StoreError::Fatal(m)) => CasOutcome::Unknown(format!(
+                        "{why}; and the record could not be read back: {m}"
+                    )),
                 }
             })
             .await;
@@ -843,6 +855,11 @@ mod tests {
 #[cfg(test)]
 #[path = "dsql_fake_pg.rs"]
 mod fake_pg;
+
+/// The store-adapter contract, over every answer to each statement.
+#[cfg(test)]
+#[path = "dsql_contract.rs"]
+mod contract;
 
 /// `DsqlStore`'s error handling, against a scripted Postgres server
 /// (`dsql_fake_pg.rs`). Each test injects a connection to the fake into the

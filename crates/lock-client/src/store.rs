@@ -30,8 +30,10 @@ pub enum StoreError {
 pub enum CasOutcome {
     /// The write was applied.
     Ok,
-    /// The condition failed; the write was not applied. Carries the record as
-    /// the store saw it (`None`: absent).
+    /// The condition failed against the record it carries, as the store last
+    /// showed it (`None`: absent). An earlier attempt of the same call (an
+    /// SDK retry) may have applied the write; then the record is that write
+    /// or a later one (spec 1.4).
     Conflict(Option<StoredRecord>),
     /// The write may or may not have been applied, now or later.
     Unknown(String),
@@ -51,6 +53,8 @@ pub enum FencedOutcome {
     Retry(String),
     /// The writes may or may not have been applied.
     Unknown(String),
+    /// Nothing was applied, and retrying will not help (a missing table,
+    /// denied access).
     Fatal(String),
 }
 
