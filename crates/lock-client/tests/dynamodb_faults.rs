@@ -593,3 +593,314 @@ async fn a_fatal_error_on_the_first_attempt_is_still_fatal() {
         FencedOutcome::Fatal(_)
     ));
 }
+
+// ------------------------------------------------- the adapter contract
+//
+// Every sequence of answers the SDK's attempts can get, checked against
+// what each outcome promises (docs/spec.md 1.4). The fake is a real
+// conditional store: it applies a write when its condition holds and the
+// answer says so, and it knows how many times each call was applied.
+
+/// What the fake does with one attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ans {
+    /// Apply if the condition holds and answer truthfully.
+    Normal,
+    /// Apply if the condition holds, then answer 500.
+    AppliedThen500,
+    /// Apply if the condition holds, then drop the connection.
+    AppliedThenDrop,
+    /// Not applied: throttled.
+    Throttled,
+    /// Not applied: 500.
+    ServerError,
+    /// Not applied: access denied.
+    Denied,
+    /// Not applied: the connection drops before the request is read.
+    Dropped,
+    /// Not applied: the transaction is cancelled by a conflict (fenced only).
+    Cancelled,
+}
+
+const CAS_ANSWERS: [Ans; 7] = [
+    Ans::Normal,
+    Ans::AppliedThen500,
+    Ans::AppliedThenDrop,
+    Ans::Throttled,
+    Ans::ServerError,
+    Ans::Denied,
+    Ans::Dropped,
+];
+const FENCED_ANSWERS: [Ans; 8] = [
+    Ans::Normal,
+    Ans::AppliedThen500,
+    Ans::AppliedThenDrop,
+    Ans::Throttled,
+    Ans::ServerError,
+    Ans::Denied,
+    Ans::Dropped,
+    Ans::Cancelled,
+];
+/// The SDK's attempts per request in these tests.
+const ATTEMPTS: u32 = 3;
+
+/// Every sequence of `ATTEMPTS` answers from `menu`.
+fn sequences(menu: &[Ans]) -> Vec<Vec<Ans>> {
+    let mut out = vec![vec![]];
+    for _ in 0..ATTEMPTS {
+        out = out
+            .into_iter()
+            .flat_map(|s| {
+                menu.iter().map(move |a| {
+                    let mut s = s.clone();
+                    s.push(*a);
+                    s
+                })
+            })
+            .collect();
+    }
+    out
+}
+
+#[derive(Default)]
+struct Fake {
+    answers: Vec<Ans>,
+    attempt: usize,
+    record: Option<StoredRecord>,
+    /// Times this call's write took effect.
+    applied: usize,
+    /// Whether the lock record names the guard's session (fenced).
+    lock_held: bool,
+    /// Transaction tokens already applied: DynamoDB answers a retry with
+    /// the same `ClientRequestToken` as the first, without applying again.
+    tokens: Vec<String>,
+}
+
+impl Fake {
+    fn next(&mut self) -> Ans {
+        let a = self
+            .answers
+            .get(self.attempt)
+            .copied()
+            .unwrap_or(Ans::Normal);
+        self.attempt += 1;
+        a
+    }
+}
+
+fn error_for(a: Ans) -> Reply {
+    match a {
+        Ans::Throttled => Reply::Err(400, "ProvisionedThroughputExceededException", json!({})),
+        Ans::ServerError | Ans::AppliedThen500 => Reply::Err(500, "InternalServerError", json!({})),
+        Ans::Denied => Reply::Err(400, "AccessDeniedException", json!({})),
+        Ans::Dropped | Ans::AppliedThenDrop => Reply::Drop,
+        Ans::Cancelled => Reply::Err(
+            400,
+            "TransactionCanceledException",
+            json!({"CancellationReasons": [{"Code": "None"}, {"Code": "TransactionConflict"}]}),
+        ),
+        Ans::Normal => unreachable!(),
+    }
+}
+
+/// The cas half of the fake: `PutItem` against one record, `GetItem` of it.
+fn cas_fake(state: Arc<Mutex<Fake>>, expect: Option<u64>, new: StoredRecord) -> Handler {
+    handler(move |op, _| {
+        let mut f = state.lock().unwrap();
+        match op {
+            "PutItem" => {
+                let a = f.next();
+                let holds = lock_core::condition_holds(expect, f.record.map(|r| r.record));
+                match a {
+                    Ans::Normal if holds => {
+                        f.record = Some(new);
+                        f.applied += 1;
+                        Reply::Ok(json!({}))
+                    }
+                    Ans::Normal => {
+                        let extra = match f.record {
+                            Some(r) => json!({"Item": item(&r)}),
+                            None => json!({}),
+                        };
+                        Reply::Err(400, "ConditionalCheckFailedException", extra)
+                    }
+                    Ans::AppliedThen500 | Ans::AppliedThenDrop => {
+                        if holds {
+                            f.record = Some(new);
+                            f.applied += 1;
+                        }
+                        error_for(a)
+                    }
+                    _ => error_for(a),
+                }
+            }
+            _ => match f.record {
+                Some(r) => Reply::Ok(json!({"Item": item(&r)})),
+                None => Reply::Ok(json!({})),
+            },
+        }
+    })
+}
+
+/// The fenced half: `TransactWriteItems` with the lock check first.
+fn fenced_fake(state: Arc<Mutex<Fake>>) -> Handler {
+    handler(move |op, body| {
+        let mut f = state.lock().unwrap();
+        assert_eq!(op, "TransactWriteItems");
+        let a = f.next();
+        let token = body["ClientRequestToken"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let seen = !token.is_empty() && f.tokens.contains(&token);
+        let mut apply = |f: &mut Fake| {
+            if !seen && f.lock_held {
+                f.applied += 1;
+                if !token.is_empty() {
+                    f.tokens.push(token.clone());
+                }
+            }
+        };
+        match a {
+            Ans::Normal if seen || f.lock_held => {
+                apply(&mut f);
+                Reply::Ok(json!({}))
+            }
+            Ans::Normal => Reply::Err(
+                400,
+                "TransactionCanceledException",
+                json!({"CancellationReasons": [{"Code": "ConditionalCheckFailed"}, {"Code": "None"}]}),
+            ),
+            Ans::AppliedThen500 | Ans::AppliedThenDrop => {
+                apply(&mut f);
+                error_for(a)
+            }
+            _ => error_for(a),
+        }
+    })
+}
+
+/// How often each outcome was seen, and with what truth: so the test shows
+/// it reached the cases that matter.
+#[derive(Default, Debug)]
+struct Seen(std::collections::BTreeMap<String, usize>);
+
+impl Seen {
+    fn note(&mut self, what: impl Into<String>) {
+        *self.0.entry(what.into()).or_default() += 1;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_cas_outcome_keeps_its_promise() {
+    let other = record(2, 3, 3, 77);
+    let newer = record(2, 3, 4, 78);
+    // (stored record, expected version): the condition holds or fails.
+    let starts = [(None, None), (Some(other), Some(3)), (Some(newer), Some(3))];
+    let mut seen = Seen::default();
+    for (start, expect) in starts {
+        let new = record(1, 4, expect.map_or(1, |v| v + 1), 5);
+        for answers in sequences(&CAS_ANSWERS) {
+            let state = Arc::new(Mutex::new(Fake {
+                answers: answers.clone(),
+                record: start,
+                ..Fake::default()
+            }));
+            let port = fake_dynamodb(cas_fake(state.clone(), expect, new)).await;
+            let out = store(port, ATTEMPTS).cas("k", expect, new).await;
+            let f = state.lock().unwrap();
+            let ctx = format!("start {start:?}, expect {expect:?}, answers {answers:?}: {out:?}");
+            assert!(f.applied <= 1, "{ctx}: applied {} times", f.applied);
+            match &out {
+                CasOutcome::Ok => {
+                    assert_eq!(f.applied, 1, "{ctx}: Ok, but not applied");
+                    assert_eq!(f.record, Some(new), "{ctx}");
+                }
+                CasOutcome::Conflict(r) => {
+                    assert!(
+                        !lock_core::condition_holds(expect, r.map(|r| r.record)),
+                        "{ctx}: a Conflict whose record satisfies the condition"
+                    );
+                    assert_eq!(
+                        *r, f.record,
+                        "{ctx}: the Conflict's record is not the store's"
+                    );
+                    assert!(
+                        f.applied == 0 || *r == Some(new),
+                        "{ctx}: applied, but the Conflict does not carry this write"
+                    );
+                }
+                CasOutcome::Fatal(_) => assert_eq!(f.applied, 0, "{ctx}: Fatal, but applied"),
+                CasOutcome::Unknown(_) => {}
+            }
+            let kind = match &out {
+                CasOutcome::Ok => "Ok",
+                CasOutcome::Conflict(_) => "Conflict",
+                CasOutcome::Fatal(_) => "Fatal",
+                CasOutcome::Unknown(_) => "Unknown",
+            };
+            seen.note(format!("{kind}, applied {}", f.applied));
+        }
+    }
+    println!("{seen:?}");
+    for must in [
+        "Ok, applied 1",
+        "Conflict, applied 0",
+        "Conflict, applied 1",
+        "Fatal, applied 0",
+        "Unknown, applied 0",
+        "Unknown, applied 1",
+    ] {
+        assert!(seen.0.contains_key(must), "never reached: {must}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_fenced_outcome_keeps_its_promise() {
+    let mut seen = Seen::default();
+    for lock_held in [true, false] {
+        for answers in sequences(&FENCED_ANSWERS) {
+            let state = Arc::new(Mutex::new(Fake {
+                answers: answers.clone(),
+                lock_held,
+                ..Fake::default()
+            }));
+            let port = fake_dynamodb(fenced_fake(state.clone())).await;
+            let out = store(port, ATTEMPTS).fenced(&guard(), a_put()).await;
+            let f = state.lock().unwrap();
+            let ctx = format!("lock held {lock_held}, answers {answers:?}: {out:?}");
+            assert!(f.applied <= 1, "{ctx}: applied {} times", f.applied);
+            let kind = match &out {
+                FencedOutcome::Applied => {
+                    assert_eq!(f.applied, 1, "{ctx}: Applied, but not applied");
+                    "Applied"
+                }
+                FencedOutcome::Rejected => {
+                    assert_eq!(f.applied, 0, "{ctx}: Rejected, but applied");
+                    "Rejected"
+                }
+                FencedOutcome::Retry(_) => {
+                    assert_eq!(f.applied, 0, "{ctx}: Retry, but applied");
+                    "Retry"
+                }
+                FencedOutcome::Fatal(_) => {
+                    assert_eq!(f.applied, 0, "{ctx}: Fatal, but applied");
+                    "Fatal"
+                }
+                FencedOutcome::Unknown(_) => "Unknown",
+            };
+            seen.note(format!("{kind}, applied {}", f.applied));
+        }
+    }
+    println!("{seen:?}");
+    for must in [
+        "Applied, applied 1",
+        "Rejected, applied 0",
+        "Retry, applied 0",
+        "Fatal, applied 0",
+        "Unknown, applied 0",
+        "Unknown, applied 1",
+    ] {
+        assert!(seen.0.contains_key(must), "never reached: {must}");
+    }
+}
