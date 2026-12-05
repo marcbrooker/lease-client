@@ -26,7 +26,7 @@ verification/aeneas (scripts/verify-aeneas.sh) and the joint workspace
 extraction tools (scripts/install-aeneas-tools.sh). If the script is killed
 midway, your files are untouched; the next run replaces the worktree.
 
-  python3 scripts/proof_mutants.py              # all mutants, about 20 minutes
+  python3 scripts/proof_mutants.py              # all mutants, about 3 hours
   python3 scripts/proof_mutants.py --committed  # HEAD only, ignoring local changes
   python3 scripts/proof_mutants.py --list
   python3 scripts/proof_mutants.py config-poll  # one mutant
@@ -65,6 +65,91 @@ class Mutant:
     # aeneas and refinement: theorems one of which must fail; veil: the
     # property the model check must report violated.
     expect: list[str]
+
+
+# Per-field completeness (issue #4): every field of every write the core
+# sends, and the fence of every `Acquired`, must be pinned by some proof. For
+# each write site, each field of `Command::Cas` (its `expect` and every field
+# of the `Record`) gets a mutant that changes only that field. `x ^ 1`
+# changes a number without overflow. `check_field_matrix` fails if `Record`
+# gains a field the matrix does not cover. Each entry: (site, field, old,
+# new, theorems one of which must fail).
+ACQUIRE_RECORD = """                let new = Record {
+                    owner: me,
+                    fence: v,
+                    version: v,
+                    released: false,
+                    writer: nonce,
+                };"""
+HEARTBEAT = """                            expect: Some(version),
+                            new: session_write(me, fence, version + 1, false, nonce),"""
+RELEASE = """                expect: Some(version),
+                new: session_write(me, fence, version + 1, true, nonce),"""
+
+
+def _acquire(field: str, line: str, new: str) -> tuple[str, str]:
+    assert line in ACQUIRE_RECORD, line
+    return ACQUIRE_RECORD, ACQUIRE_RECORD.replace(line, new, 1)
+
+
+def _session(block: str, args: str, new_args: str) -> tuple[str, str]:
+    assert args in block, args
+    return block, block.replace(args, new_args, 1)
+
+
+FIELD_MATRIX = [
+    # acquire: the write that takes the lock
+    ("acquire", "expect", "                        expect: obs.version,",
+     "                        expect: None,", ["decide_spec"]),
+    ("acquire", "owner", *_acquire("owner", "owner: me,", "owner: me ^ 1,"), ["decide_spec"]),
+    ("acquire", "fence", *_acquire("fence", "fence: v,", "fence: v ^ 1,"), ["decide_spec"]),
+    ("acquire", "version", *_acquire("version", "version: v,", "version: v ^ 1,"), ["decide_spec"]),
+    ("acquire", "released", *_acquire("released", "released: false,", "released: true,"),
+     ["decide_sim"]),
+    ("acquire", "writer", *_acquire("writer", "writer: nonce,", "writer: nonce ^ 1,"),
+     ["decide_spec"]),
+]
+for _site, _block, _rel, _thm, _rel_thm in (
+    ("heartbeat", HEARTBEAT, "false", "step_holding", "step_holding_sim"),
+    ("release", RELEASE, "true", "release_held_spec", "release_held_spec"),
+):
+    _args = f"(me, fence, version + 1, {_rel}, nonce)"
+    FIELD_MATRIX += [
+        (_site, "expect", *_session(_block, "expect: Some(version),", "expect: None,"), [_thm]),
+        (_site, "owner", *_session(_block, _args, f"(me ^ 1, fence, version + 1, {_rel}, nonce)"),
+         [_thm]),
+        (_site, "fence", *_session(_block, _args, f"(me, fence ^ 1, version + 1, {_rel}, nonce)"),
+         [_thm]),
+        (_site, "version", *_session(_block, _args, f"(me, fence, version, {_rel}, nonce)"), [_thm]),
+        (_site, "released",
+         *_session(_block, _args, f"(me, fence, version + 1, {'false' if _rel == 'true' else 'true'}, nonce)"),
+         [_rel_thm]),
+        (_site, "writer", *_session(_block, _args, f"(me, fence, version + 1, {_rel}, nonce ^ 1)"),
+         [_thm]),
+    ]
+FIELD_MATRIX += [
+    ("acquired-from-record", "fence", "        Command::Acquired { fence: r.fence },",
+     "        Command::Acquired { fence: r.fence ^ 1 },", ["step_writing"]),
+    ("acquired-on-write", "fence", "                Command::Acquired { fence },",
+     "                Command::Acquired { fence: fence ^ 1 },", ["step_writing"]),
+]
+
+FIELD_MUTANTS = [
+    Mutant(f"field-{site}-{field}", f"{site}: change only the {field} of what the core sends",
+           "refinement", CORE, old, new, expect)
+    for site, field, old, new, expect in FIELD_MATRIX
+]
+
+
+def check_field_matrix() -> None:
+    """Every `Record` field, and `expect`, has a mutant at every write site."""
+    src = (ROOT / CORE).read_text()
+    m = re.search(r"pub struct Record \{(.*?)\n\}", src, re.S)
+    fields = set(re.findall(r"pub (\w+):", m.group(1))) | {"expect"}
+    for site in ("acquire", "heartbeat", "release"):
+        have = {f for s, f, *_ in FIELD_MATRIX if s == site}
+        if fields - have:
+            sys.exit(f"field mutants: {site} has none for {', '.join(sorted(fields - have))}")
 
 
 MUTANTS = [
@@ -201,22 +286,7 @@ MUTANTS = [
         "                if !condition_holds(expect, cur) {",
         ["cas_outcome_spec"],
     ),
-    Mutant(
-        "heartbeat-writes-released",
-        "a heartbeat writes the record as released (P1; issue #4)",
-        "refinement", CORE,
-        "new: session_write(me, fence, version + 1, false, nonce),",
-        "new: session_write(me, fence, version + 1, true, nonce),",
-        ["step_holding_sim"],
-    ),
-    Mutant(
-        "acquire-writes-released",
-        "an acquiring write writes the record as released (P1; issue #4)",
-        "refinement", CORE,
-        "                    released: false,\n",
-        "                    released: true,\n",
-        ["decide_sim"],
-    ),
+    *FIELD_MUTANTS,
     Mutant(
         "heartbeat-wrong-fence",
         "a heartbeat carries a fence other than its session's (P4)",
@@ -402,6 +472,7 @@ def main() -> int:
                     help="mutate HEAD only, ignoring uncommitted changes")
     a = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
+    check_field_matrix()
     if a.list:
         for m in MUTANTS:
             print(f"{m.name:24} {m.kind:10} {', '.join(m.expect):24} {m.why}")

@@ -9,7 +9,7 @@
 #   scripts/check.sh --model       # + Veil model checks and refinement (13.5 GiB)
 #   scripts/check.sh --proofs      # Aeneas and refinement proofs, no re-extraction
 #   scripts/check.sh --relation    # the monitor's relations against Relation.lean
-#   scripts/check.sh --mutants     # cancellation, simulation and proof mutants (~40 min)
+#   scripts/check.sh --mutants     # cancellation, simulation and proof mutants (~3.5 h)
 #   scripts/check.sh --dynamodb    # conformance against a real table (needs its env vars)
 #   scripts/check.sh --dsql        # conformance against a real cluster (needs its env vars)
 #   scripts/check.sh --all         # every level except the real services (~1.5 h)

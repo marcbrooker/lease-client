@@ -352,7 +352,7 @@ builds Rust runs `--quick` first:
 | `--model` | the nine Veil model checks (13.5 GiB), then the proofs | `Protocol.lean` | ~10 min |
 | `--proofs` | the Aeneas and refinement proofs | `verification/aeneas` or `refinement` | ~1 min warm |
 | `--relation` | the monitor's `R`, `E` and `CmdR` against `Relation.lean` | the monitor, `Relation.lean` | ~1 min |
-| `--mutants` | cancellation, simulation and proof mutants: each must be caught | after changing a test or a proof | ~40 min |
+| `--mutants` | cancellation, simulation and proof mutants: each must be caught | after changing a test or a proof | ~3.5 h |
 | `--dynamodb`, `--dsql` | conformance against the real service (below) | a backend or the codec | |
 | `--all` | every level but the real services | before a release | ~1.5 h |
 
@@ -667,7 +667,7 @@ Separately:
   not covered").
 
 **Evidence the proofs constrain behaviour.** `python3
-scripts/proof_mutants.py` (about 20 minutes) applies each of these small
+scripts/proof_mutants.py` (about 3 hours) applies each of these small
 mutations in a separate worktree, rebuilds, and requires the named proof
 to fail:
 
@@ -686,9 +686,19 @@ to fail:
 | `settle-ignores-retries` | report "not applied" after a retry (issue #2) | `settle_spec` |
 | `cas-fatal-if-uncertain` | report `Fatal` for a write that may have landed when its read-back fails | `cas_outcome_spec` |
 | `cas-conflict-if-condition-holds` | report `Conflict` when the record read back satisfies the condition | `cas_outcome_spec` |
-| `heartbeat-writes-released` | a heartbeat writes the record as released (issue #4) | `step_holding_sim` (refinement) |
-| `acquire-writes-released` | an acquiring write writes the record as released (issue #4) | `decide_sim` (refinement) |
 | `heartbeat-wrong-fence` | send a heartbeat with another session's fence (Veil model) | `owner_only`, model check 1 |
+
+**Every field of what the core sends is pinned.** Issue #4 showed that a
+field the proofs never mention can be changed freely: no theorem
+constrained `released` on an acquire or a heartbeat. So `proof_mutants.py`
+also has a mutant for each field of each write the core sends (`expect`,
+and `owner`, `fence`, `version`, `released` and `writer` of the record, at
+the acquire, the heartbeat and the release), and for the fence of each
+`Acquired`: 20 `field-*` mutants, each changing only that one field. Each
+must fail a named proof: the Aeneas specs (`decide_spec`, `step_holding`,
+`release_held_spec`, `step_writing`) for most, the refinement
+(`decide_sim`, `step_holding_sim`) for `released`. The script refuses to
+run if `Record` gains a field the matrix does not cover.
 
 **Fencing at every size, along every run** (`verification/refinement`,
 `LockRefinement/Invariants.lean`; the invariant is in
