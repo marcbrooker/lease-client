@@ -1,0 +1,26 @@
+# An experiment: property-based tests of the lease client with ephyra
+# (https://github.com/datadog-labs/ephyra), on branch ephyra-experiment.
+# Not a member of the main workspace, so it never runs in scripts/check.sh
+# and its dependencies stay out of the main Cargo.lock. See README.md.
+[workspace]
+
+[package]
+name = "lease-ephyra"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# In-process coverage (needs RUSTFLAGS="-C instrument-coverage"; run.sh).
+coverage = ["ephyra/coverage"]
+
+[dev-dependencies]
+ephyra = "0.0.1"
+lock-core = { package = "distributed-lock-core", path = "../../crates/lock-core" }
+distributed-lock-client = { path = "../../crates/lock-client" }
+tokio = { version = "1.54", features = ["full", "test-util"] }
+
+# STARTUP.md: many bugs show first as a failed debug_assert or an overflow.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
