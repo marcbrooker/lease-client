@@ -132,7 +132,11 @@ attempts took effect. Each outcome then promises:
 
 In every case a call's write is applied at most once: a `cas` retry fails
 its version condition against its own write, and a DynamoDB transaction
-retry carries the first attempt's `ClientRequestToken`.
+retry carries the first attempt's `ClientRequestToken`. That token lasts 10
+minutes; a retry after that is checked as a new request, which applies at
+most once more only if its lock check still passes, and then the session
+still holds the lock (P3). A retry whose lock check fails then is why
+`Rejected` is settled like `Fatal` and `Retry` below (issue #7).
 
 So a definite "not applied" (`Fatal`, `Retry`, `Rejected`) needs every
 attempt to be known not to have applied. On DynamoDB that holds only when the

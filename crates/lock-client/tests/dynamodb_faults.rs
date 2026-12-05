@@ -906,3 +906,35 @@ async fn every_fenced_outcome_keeps_its_promise() {
         assert!(seen.0.contains_key(must), "never reached: {must}");
     }
 }
+
+/// Issue #7, a follow-up to issue #2. Attempt 1 of a fenced transaction is applied and
+/// answered 500. Before the SDK's next attempt arrives, another client takes
+/// the lock and the `ClientRequestToken` passes its 10 minutes, so DynamoDB
+/// checks that attempt as a new request and cancels it on the lock check.
+/// The transaction landed, so the outcome must not be `Rejected`.
+#[tokio::test]
+async fn a_fenced_write_rejected_after_an_applied_attempt_is_unknown() {
+    let state = Arc::new(Mutex::new(Fake {
+        answers: vec![Ans::AppliedThen500],
+        lock_held: true,
+        ..Fake::default()
+    }));
+    let (fake, s) = (fenced_fake(state.clone()), state.clone());
+    let port = fake_dynamodb(handler(move |op, body| {
+        let reply = fake(op, body);
+        // Between the attempts: the takeover, and the token expires.
+        let mut f = s.lock().unwrap();
+        f.lock_held = false;
+        f.tokens.clear();
+        reply
+    }))
+    .await;
+    let out = store(port, ATTEMPTS).fenced(&guard(), a_put()).await;
+    let f = state.lock().unwrap();
+    let ctx = format!(
+        "{out:?} after {} attempts, applied {}",
+        f.attempt, f.applied
+    );
+    assert_eq!(f.applied, 1, "{ctx}");
+    assert!(matches!(out, FencedOutcome::Unknown(_)), "{ctx}");
+}

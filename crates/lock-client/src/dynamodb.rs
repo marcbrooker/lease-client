@@ -226,7 +226,17 @@ impl DynamoStore {
                 .send()
                 .await,
         );
+        // `Rejected` is settled too: a retry is checked as a new request once
+        // its `ClientRequestToken` is more than 10 minutes old, so a lock
+        // check that fails on a retry says nothing about an earlier attempt
+        // that applied (issue #7).
         match out {
+            FencedOutcome::Rejected if !attempts.not_applied_holds() => FencedOutcome::Unknown(
+                format!(
+                    "the lock check failed (after {} attempts: an earlier one may have been applied)",
+                    attempts.count()
+                ),
+            ),
             FencedOutcome::Fatal(m) | FencedOutcome::Retry(m) if !attempts.not_applied_holds() => {
                 FencedOutcome::Unknown(format!(
                     "{m} (after {} attempts: an earlier one may have been applied)",
