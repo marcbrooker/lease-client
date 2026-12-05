@@ -319,7 +319,9 @@ a broken store into a busy loop of acquires; back off between attempts.
 
 ### What the library cannot check for you
 
-- **Owner ids are unique.** `LockClient::new` draws a random 63-bit id.
+- **Owner ids are unique.** `LockClient::new` draws a random 63-bit id
+  from the operating system's generator, so workers forked without `exec`
+  still draw different ids and nonces (issue #11).
   `LockClient::with_owner` lets you choose one, and two clients with the
   same id are two sessions the protocol cannot tell apart. Avoid it outside
   tests.
@@ -1075,8 +1077,9 @@ code:
 - **The driver** (`client.rs`). Each event must reflect what the store
   returned. `now` must be read after the response arrives, and before a
   request is sent; the driver does both. Nonces must be fresh: they are
-  random 63-bit values. Timeouts must map to `Unknown`, and every request
-  must be bounded by `rpc_timeout`. The holder task must hand a release
+  random 63-bit values from the operating system's generator. Timeouts
+  must map to `Unknown`, and every request must be bounded by
+  `rpc_timeout`. The holder task must hand a release
   request to the core while a heartbeat is out, not wait for the heartbeat
   to finish first.
 - **The backends** (`dynamodb.rs`, `dsql.rs`). They must implement the

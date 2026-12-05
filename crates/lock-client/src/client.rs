@@ -238,8 +238,14 @@ impl std::error::Error for Error {}
 
 /// A fresh random identifier in `1..=i64::MAX`, so it fits every backend's
 /// integer type and is never the "no nonce" value 0.
+///
+/// Drawn from the operating system's generator (`getrandom`), not `rand`'s
+/// thread generator: `fork` copies the thread generator's state, so workers
+/// forked without `exec` would draw the same owner ids and nonces and hold
+/// one lock at once (issue #11). The OS generator is not copied.
 pub fn random_id() -> u64 {
-    rand::random_range(1..=i64::MAX as u64)
+    use rand::TryRngCore;
+    rand::Rng::random_range(&mut rand::rngs::OsRng.unwrap_err(), 1..=i64::MAX as u64)
 }
 
 /// The fencing check a store-side fenced write must perform: the lock record
