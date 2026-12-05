@@ -206,7 +206,9 @@ async fn read_only_fenced(
 /// outcomes and their fences.
 #[cfg(distributed_lock_test_hooks)]
 async fn race(check: Check) -> (FencedOutcome, FencedOutcome, u64, u64) {
-    let store_a = Arc::new(store().await);
+    // A's transaction stays open while B waits out a lease, longer than
+    // the default fenced timeout.
+    let store_a = Arc::new(store().await.with_fenced_timeout(Duration::from_secs(60)));
     let store_b = Arc::new(store().await); // a separate connection
     let run = random_id();
     let key = format!("lock-client-it/{run}/skew");

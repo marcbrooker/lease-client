@@ -52,6 +52,8 @@ pub struct DsqlStore {
     conn: ConnSlot<Client>,
     /// How long `fenced` waits for the connection before giving up.
     fenced_wait: Duration,
+    /// How long `fenced`'s transaction may hold the connection.
+    fenced_timeout: Duration,
 }
 
 impl Conn for Client {
@@ -300,6 +302,7 @@ impl DsqlStore {
                 Box::pin(async move { connect(&sdk, &endpoint, &region, Login::Role(&role)).await })
             })),
             fenced_wait: Duration::from_secs(5),
+            fenced_timeout: Duration::from_secs(5),
         })
     }
 
@@ -391,6 +394,19 @@ impl DsqlStore {
         self
     }
 
+    /// How long [`DsqlStore::fenced`]'s transaction may hold the store's
+    /// one connection, from `START TRANSACTION` to the answer to `COMMIT`.
+    /// The default is 5 s. A transaction that runs out of time is dropped
+    /// and its connection discarded, so the server rolls it back unless
+    /// `COMMIT` was already sent: the outcome is `Retry` before `COMMIT`,
+    /// `Unknown` after. Without a bound, a server or path that went silent
+    /// mid-transaction would hold the connection, and with it every
+    /// heartbeat and read on the store, until TCP gave up (issue #8).
+    pub fn with_fenced_timeout(mut self, limit: Duration) -> Self {
+        self.fenced_timeout = limit;
+        self
+    }
+
     /// Keep fenced transactions short: well under `rpc_timeout`, and so well
     /// under the heartbeat period. The store has one connection, so this
     /// transaction holds up the holder's heartbeats and reads while it runs,
@@ -451,40 +467,59 @@ impl DsqlStore {
         pause: Option<Pause>,
     ) -> FencedOutcome {
         let table = self.table.clone();
+        // Set just before `COMMIT` is sent: a transaction that runs out of
+        // time before then cannot have committed.
+        let committing = std::sync::atomic::AtomicBool::new(false);
         let r = self
-            .with_conn(Some(self.fenced_wait), async |c| {
-                let tx = c.transaction().await?;
-                // A no-op update, so the lock row joins this transaction's
-                // write set (A6).
-                let lock_sql = format!(
-                    "UPDATE {table} SET writer = writer \
+            .conn
+            .with_conn_limit(
+                Some(self.fenced_wait),
+                Some(self.fenced_timeout),
+                async |c| {
+                    let tx = c.transaction().await?;
+                    // A no-op update, so the lock row joins this transaction's
+                    // write set (A6).
+                    let lock_sql = format!(
+                        "UPDATE {table} SET writer = writer \
                      WHERE key = $1 AND owner = $2 AND fence = $3 AND released = false"
-                );
-                let params: [&(dyn ToSql + Sync); 3] =
-                    [&guard.key, &(guard.owner as i64), &(guard.fence as i64)];
-                if tx.execute(&lock_sql, &params).await? != 1 {
-                    tx.rollback().await?;
-                    return Ok::<_, Fenced>(false);
-                }
-                Self::pause(pause).await;
-                for (sql, params) in statements {
-                    tx.execute(*sql, params).await?;
-                }
-                tx.commit().await.map_err(Fenced::AtCommit)?;
-                Ok(true)
-            })
+                    );
+                    let params: [&(dyn ToSql + Sync); 3] =
+                        [&guard.key, &(guard.owner as i64), &(guard.fence as i64)];
+                    if tx.execute(&lock_sql, &params).await? != 1 {
+                        tx.rollback().await?;
+                        return Ok::<_, Fenced>(false);
+                    }
+                    Self::pause(pause).await;
+                    for (sql, params) in statements {
+                        tx.execute(*sql, params).await?;
+                    }
+                    committing.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tx.commit().await.map_err(Fenced::AtCommit)?;
+                    Ok(true)
+                },
+            )
             .await;
+        let limit = self.fenced_timeout;
         match r {
             Err(StoreError::Fatal(m)) => FencedOutcome::Fatal(m),
             Err(StoreError::Transient(m)) => FencedOutcome::Retry(m),
-            Ok(Ok(true)) => FencedOutcome::Applied,
-            Ok(Ok(false)) => FencedOutcome::Rejected,
-            Ok(Err(Fenced::BeforeCommit(e))) => match classify(&e) {
+            Ok(None) if committing.load(std::sync::atomic::Ordering::SeqCst) => {
+                FencedOutcome::Unknown(format!(
+                    "no answer to COMMIT within the fenced timeout {limit:?}"
+                ))
+            }
+            Ok(None) => FencedOutcome::Retry(format!(
+                "the transaction did not finish within the fenced timeout {limit:?}; \
+                 it was not committed"
+            )),
+            Ok(Some(Ok(true))) => FencedOutcome::Applied,
+            Ok(Some(Ok(false))) => FencedOutcome::Rejected,
+            Ok(Some(Err(Fenced::BeforeCommit(e)))) => match classify(&e) {
                 Failure::NotApplied(m) => FencedOutcome::Retry(m),
                 Failure::Unknown(m) => FencedOutcome::Unknown(m),
                 Failure::Fatal(m) => FencedOutcome::Fatal(m),
             },
-            Ok(Err(Fenced::AtCommit(e))) => commit_failure(&e),
+            Ok(Some(Err(Fenced::AtCommit(e)))) => commit_failure(&e),
         }
     }
 }
@@ -1404,5 +1439,96 @@ mod faults {
             fenced(Error("42P01"), Count(1), Count(0)).await.0,
             FencedOutcome::Fatal(_)
         ));
+    }
+
+    /// Issue #8. A server that stops answering in the middle of a fenced transaction,
+    /// with the connection left open, does not keep the store's connection:
+    /// `fenced` returns, and the next request on the store is answered.
+    #[tokio::test]
+    async fn a_fenced_call_the_server_stops_answering_gives_the_connection_back() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const APP: &str = "UPDATE resource SET v = v + 1";
+        // The scripted server, which notes when it runs the application's
+        // statement.
+        let silent = Arc::new(AtomicBool::new(false));
+        let ran_app = silent.clone();
+        let (port, log) = start(Arc::new(move |sql: &str, describe: bool| {
+            if sql == APP && !describe {
+                ran_app.store(true, SeqCst);
+            }
+            if sql.starts_with("SELECT") {
+                Answer::Rows(vec![])
+            } else {
+                Answer::Count(1)
+            }
+        }))
+        .await;
+        // In front of it, a relay for one connection. It passes bytes both
+        // ways until the server has run that statement. From then on it
+        // passes nothing from the server and keeps both sockets open.
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = front.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut a, _) = front.accept().await.unwrap();
+            let mut b = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let (mut from_store, mut to_store) = a.split();
+            let (mut from_server, mut to_server) = b.split();
+            let up = tokio::io::copy(&mut from_store, &mut to_server);
+            let down = async {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = from_server.read(&mut buf).await.unwrap();
+                    if silent.load(SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    to_store.write_all(&buf[..n]).await.unwrap();
+                }
+            };
+            let _ = tokio::join!(up, down);
+        });
+        let sdk = SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let mut s = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks").unwrap();
+        let connect = move |port: u16| async move {
+            let mut cfg = tokio_postgres::Config::new();
+            cfg.host("127.0.0.1")
+                .port(port)
+                .user("lock_client")
+                .dbname("postgres")
+                .ssl_mode(tokio_postgres::config::SslMode::Disable);
+            let (client, conn) = cfg
+                .connect(tokio_postgres::NoTls)
+                .await
+                .map_err(|e| StoreError::Transient(e.to_string()))?;
+            tokio::spawn(conn);
+            Ok(client)
+        };
+        // The store's connection goes through the relay. A reconnect would
+        // go straight to the server, which answers.
+        s.conn
+            .set_connector(Arc::new(move || Box::pin(connect(port))));
+        s.conn.install(connect(relay).await.unwrap()).await;
+        let s = Arc::new(s);
+        let guard = FenceGuard {
+            key: "k".into(),
+            owner: ME,
+            fence: 3,
+        };
+        let st = s.clone();
+        let fenced = tokio::spawn(async move { st.fenced(&guard, &[(APP, &[])]).await });
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        // A request on the store, given the default `rpc_timeout`.
+        let read = tokio::time::timeout(Duration::from_secs(2), s.read("k")).await;
+        assert!(
+            fenced.is_finished() && matches!(read, Ok(Ok(None))),
+            "7 s after the server went silent (fenced timeout 5 s): fenced returned = {}, read = {read:?}, \
+             the server ran {:?}",
+            fenced.is_finished(),
+            log.lock().unwrap()
+        );
     }
 }

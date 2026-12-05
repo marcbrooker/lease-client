@@ -162,6 +162,20 @@ impl<C: Conn> ConnSlot<C> {
         wait: Option<Duration>,
         f: impl AsyncFnOnce(&mut C) -> T,
     ) -> Result<T, StoreError> {
+        let out = self.with_conn_limit(wait, None, f).await?;
+        Ok(out.expect("no limit, so `f` ran to the end"))
+    }
+
+    /// `with_conn`, with `f` given at most `limit` on the connection
+    /// (`None`: no limit). If `f` runs out of time it is dropped, the
+    /// connection is discarded as for a cancelled request, and this returns
+    /// `Ok(None)`: `f` has started, so it may have sent something.
+    pub async fn with_conn_limit<T>(
+        &self,
+        wait: Option<Duration>,
+        limit: Option<Duration>,
+        f: impl AsyncFnOnce(&mut C) -> T,
+    ) -> Result<Option<T>, StoreError> {
         let mut guard = match wait {
             // await-audit: bounded: only `read` and `cas` pass `None`, and the driver wraps both in rpc_timeout; `fenced` passes Some(fenced_wait) and is bounded below.
             None => self.slot.lock().await,
@@ -209,8 +223,15 @@ impl<C: Conn> ConnSlot<C> {
         let Slot::Ready(client) = &mut *slot.conn else {
             unreachable!("connected above");
         };
-        let out = f(client).await;
+        let out = match limit {
+            None => f(client).await,
+            Some(d) => match rt::timeout(d, f(client)).await {
+                Ok(out) => out,
+                // `slot` is not done, so dropping it discards the connection.
+                Err(_) => return Ok(None),
+            },
+        };
         slot.done = true;
-        Ok(out)
+        Ok(Some(out))
     }
 }
