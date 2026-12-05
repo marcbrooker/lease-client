@@ -917,3 +917,50 @@ async fn a_waiter_takes_over_within_p9_after_a_holder_crash() {
     let took = at - crash_at;
     assert!(took <= bound, "took {took:?}, P9 bound {bound:?}");
 }
+
+/// The first write is applied but its reply is lost; reads fail for 10 s
+/// after it, so the core resolves its write only after the hold window.
+struct SlowResolve {
+    inner: MemStore,
+    wrote: std::sync::atomic::AtomicBool,
+    heal: tokio::time::Instant,
+}
+
+impl Store for SlowResolve {
+    async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
+        if self.wrote.load(Ordering::SeqCst) && tokio::time::Instant::now() < self.heal {
+            return Err(StoreError::Transient("unavailable".into()));
+        }
+        self.inner.read(key).await
+    }
+    async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
+        let first = !self.wrote.swap(true, Ordering::SeqCst);
+        match self.inner.cas(key, expect, new).await {
+            CasOutcome::Ok if first => CasOutcome::Unknown("reply lost".into()),
+            other => other,
+        }
+    }
+}
+
+/// Issue #1: a write resolved after its lease ran out must not end `acquire`
+/// early. While `wait` remains, acquire tries again and gets the lock.
+#[tokio::test(start_paused = true)]
+async fn acquire_keeps_trying_after_a_slow_resolution() {
+    let start = tokio::time::Instant::now();
+    let store = SlowResolve {
+        inner: MemStore::new(),
+        wrote: Default::default(),
+        heal: start + Duration::from_secs(10),
+    };
+    let client = LockClient::with_owner(store, cfg(), 1)
+        .unwrap()
+        .with_tokio_clock();
+    let lease = client
+        .acquire("k", Duration::from_secs(30))
+        .await
+        .unwrap()
+        .expect("wait had not run out");
+    assert_eq!(lease.fence(), 2);
+    assert!(start.elapsed() < Duration::from_secs(30));
+    // With a wait too short for resolution plus one lease, None is correct.
+}

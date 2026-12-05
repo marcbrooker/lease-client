@@ -795,22 +795,31 @@ impl<S: Store> LockClient<S> {
         };
         let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         let deadline = self.driver.now().saturating_add(wait_ms);
-        let (s, cmd) = self
-            .driver
-            .drive(key, State::Idle, Event::Acquire { deadline }, &|_| {})
-            .await?;
-        match cmd {
+        let (s, cmd) = loop {
+            let (s, cmd) = self
+                .driver
+                .drive(key, State::Idle, Event::Acquire { deadline }, &|_| {})
+                .await?;
             // The caller may not have polled this future for a while after
             // the claim was written (it was starved, or the runtime was
-            // stalled). If the lease has already run out by our own clock,
-            // another client may hold the lock, so report that nothing was
-            // acquired instead of a lease that is dead on arrival. The record
-            // may still name us, as after any acquire that gives up.
-            Command::Acquired { .. }
-                if !lock_core::is_valid(self.driver.core, s, self.driver.now()) =>
+            // stalled), or the core resolved an unknown write only after the
+            // lease had run out. If the lease has already run out by our own
+            // clock, another client may hold the lock, so never hand back a
+            // lease that is dead on arrival. While `wait` has not run out,
+            // acquire again (the record may still name us, so this waits out
+            // one lease, as after any acquire that gives up). Past the
+            // deadline, report that nothing was acquired.
+            if matches!(cmd, Command::Acquired { .. })
+                && !lock_core::is_valid(self.driver.core, s, self.driver.now())
             {
-                Ok(None)
+                if self.driver.now() < deadline {
+                    continue;
+                }
+                return Ok(None);
             }
+            break (s, cmd);
+        };
+        match cmd {
             Command::Acquired { fence } => Ok(Some(Lease::start(
                 self.driver.clone(),
                 key,
