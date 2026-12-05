@@ -11,6 +11,7 @@ import LockRefinement.Invariants
 import LockRefinement.MultiRuns
 import LockRefinement.Trusted
 import LockRefinement.Cancel
+import LockRefinement.Adapter
 
 #print axioms LockRefinement.step_sim
 #print axioms LockRefinement.decide_sim
@@ -44,3 +45,4 @@ import LockRefinement.Cancel
 #print axioms LockRefinement.drun_reachable
 #print axioms LockRefinement.drun_mutex
 #print axioms LockRefinement.drun_no_spurious_loss
+#print axioms LockRefinement.cas_outcome_E

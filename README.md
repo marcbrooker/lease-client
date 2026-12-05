@@ -639,6 +639,16 @@ Separately:
   on a `Run` of its own (`multiRun_run`): each stays related to its client,
   and P2, P3 and P4 hold along the whole run (`multiRun_fencing`,
   `multiRun_owner_only`).
+- **From the adapters' `cas` to the event hypothesis** (`Adapter.lean`).
+  The run theorems assume every event the core gets satisfies `E`: the
+  model's response slots hold what the event says. `cas_outcome_E` shows
+  that the event `lock_core::cas_outcome` leads to (`CasOk`, `CasConflict`
+  with the record read back, `CasUnknown`, or none for `Fatal`, which ends
+  the session) satisfies `E`, given one named assumption, `Honest`: the
+  adapter's "applied" and "not applied" answers match the model's response,
+  and a record it reads back is the response's record. `Honest` is where
+  the formal chain meets the real services (part of A5, and each adapter's
+  error mapping, which the answer-sequence tests check).
 - **Cancellation** (`Cancel.lean`). Dropping an `acquire` or a `Lease`
   future at any await, or never polling it again, is a restart of the core,
   which the model already allows as `crash`. `DRun` is `Run` with the

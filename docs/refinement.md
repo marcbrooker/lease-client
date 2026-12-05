@@ -310,6 +310,35 @@ and with the assumption `fencedLocksRow` and the P2/P3 invariant.
   `multiRun_fencing`, `multiRun_owner_only`, `multiRun_is_valid`.
 - `LockRefinement/Audit.lean`: axiom audit.
 
+### From the adapters' `cas` to `E`
+
+`LockRefinement/Adapter.lean` connects the store adapters to the event
+hypothesis the run theorems assume. Both adapters decide a `cas` outcome
+with `lock_core::cas_outcome` (docs/spec.md 1.4). `casEvent` is the event
+the driver hands the core for each verdict: `CasOk`, `CasConflict` with the
+record read back, `CasUnknown`, or none for `Fatal`, since the driver then
+ends the session, which `Run.restart` already covers.
+
+`cas_outcome_E` shows that this event satisfies `E c ev v`, given `Honest c
+v write back`:
+
+- the model's write has been answered;
+- an "applied" answer means the model's write applied (`rsOk = true`);
+- a "not applied" answer, certain or not, means it did not (`rsOk = false`).
+  For an uncertain one whose write landed anyway (a DSQL error after commit,
+  a retried DynamoDB request), that is the model's `sdkRetry` response;
+- a record read back is the response slot's record (`RecR`).
+
+`Honest` is not proved: it is the statement, in the model's terms, of A5
+and of each adapter's error mapping, which the answer-sequence tests check.
+`E` itself does not mention the write's condition, so the condition check in
+`cas_outcome` is not what this lemma needs. That check keeps `Honest`
+satisfiable. The two model actions that answer a write with `rsOk = false`,
+`storeApply` and `sdkRetry`, take the response's record from the store at
+that moment, when its version is not the expected one. So an adapter that
+reported `Conflict` with a record satisfying the condition could not be
+honest. (This is read off the two actions, not proved as an invariant.)
+
 ### Cancellation
 
 `LockRefinement/Cancel.lean` makes the driver's await points explicit.
