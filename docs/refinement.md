@@ -26,7 +26,10 @@ Both sides are generated, not transcribed:
 `step_sim` says that the core step returns without panicking, and that its
 result is matched by zero, one or two actions of client `c` in the model. The
 model state afterwards is related to the new core state by `R`, and the
-model client has sent what the core's command asks for (`CmdR`).
+model client has sent what the core's command asks for (`CmdR`): for a
+write, its expected version, fence, nonce and send time, and whether it
+releases the record (the `released` flag is set exactly for the model's
+release writes; issue #4).
 
 `is_valid_sim` links the core's lease check to the model's `valid` predicate,
 which the `mutual_exclusion` property (P1) is stated over.

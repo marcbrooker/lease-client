@@ -855,6 +855,12 @@ fn cmd_check(cmd: &Command, v: &ModelClient, now: u64, tx: &Tx) -> Result<(), St
                 "Cas at {now}, model sent at {}",
                 v.rq_send
             );
+            req!(
+                new.released == (v.rq_kind == "rel"),
+                "Cas writes released {}, model's write is {}",
+                new.released,
+                v.rq_kind
+            );
         }
         Command::Acquired { fence } => {
             req!(

@@ -202,6 +202,22 @@ MUTANTS = [
         ["cas_outcome_spec"],
     ),
     Mutant(
+        "heartbeat-writes-released",
+        "a heartbeat writes the record as released (P1; issue #4)",
+        "refinement", CORE,
+        "new: session_write(me, fence, version + 1, false, nonce),",
+        "new: session_write(me, fence, version + 1, true, nonce),",
+        ["step_holding_sim"],
+    ),
+    Mutant(
+        "acquire-writes-released",
+        "an acquiring write writes the record as released (P1; issue #4)",
+        "refinement", CORE,
+        "                    released: false,\n",
+        "                    released: true,\n",
+        ["decide_sim"],
+    ),
+    Mutant(
         "heartbeat-wrong-fence",
         "a heartbeat carries a fence other than its session's (P4)",
         "veil", MODEL,
@@ -225,11 +241,17 @@ def remove_worktree(wt: Path) -> None:
 
 
 def clone(src: Path, dst: Path) -> None:
-    """A copy-on-write clone (APFS), so a built workspace costs no space."""
+    """A copy-on-write clone where the file system can (APFS, btrfs, XFS),
+    so a built workspace costs no space; a plain copy where not. As
+    `cow_copy` in scripts/lib.sh."""
     if not src.exists():
         sys.exit(f"{src} is missing; build it in the checkout first (see --help)")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cp", "-Rc", str(src), str(dst)], check=True)
+    if sys.platform == "darwin":
+        cmd = ["cp", "-Rc", str(src), str(dst)]
+    else:
+        cmd = ["cp", "-a", "--reflink=auto", str(src), str(dst)]
+    subprocess.run(cmd, check=True)
 
 
 def prepare_worktree(committed: bool, kinds: set[str]) -> Path:

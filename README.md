@@ -684,6 +684,8 @@ to fail:
 | `settle-ignores-retries` | report "not applied" after a retry (issue #2) | `settle_spec` |
 | `cas-fatal-if-uncertain` | report `Fatal` for a write that may have landed when its read-back fails | `cas_outcome_spec` |
 | `cas-conflict-if-condition-holds` | report `Conflict` when the record read back satisfies the condition | `cas_outcome_spec` |
+| `heartbeat-writes-released` | a heartbeat writes the record as released (issue #4) | `step_holding_sim` (refinement) |
+| `acquire-writes-released` | an acquiring write writes the record as released (issue #4) | `decide_sim` (refinement) |
 | `heartbeat-wrong-fence` | send a heartbeat with another session's fence (Veil model) | `owner_only`, model check 1 |
 
 **Fencing at every size, along every run** (`verification/refinement`,

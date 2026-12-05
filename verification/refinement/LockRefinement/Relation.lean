@@ -95,7 +95,7 @@ def CmdR (cmd : LockCore.Command) (v : View) (now : Nat) : Prop :=
   | .Read => v.rd = .inflight ∧ v.rdSend = now
   | .Cas e r =>
       v.rq = .inflight ∧ v.rqExpect = verN e ∧ v.rqFence = r.fence.val ∧ v.rqNonce = r.writer.val ∧
-      v.rqSend = now
+      v.rqSend = now ∧ (r.released = true ↔ v.rqKind = .rel)
   | .Acquired f => v.holds = true ∧ v.myFence = f.val
   | .NotAcquired => v.phase = .idle
   | .Lost => v.phase = .idle
