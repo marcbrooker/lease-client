@@ -507,3 +507,89 @@ fn a_key_attribute_that_names_a_record_field_is_refused() {
     // Any other name is fine.
     let _ = store(1, 1).with_key_attribute("lock_id");
 }
+
+/// Issue #2: the first attempt of a fenced transaction is applied but
+/// answered 500, and the SDK's retry is denied. The transaction landed, so
+/// the outcome must not say it did not: `Unknown`, not `Fatal`.
+#[tokio::test]
+async fn a_fenced_write_denied_after_an_applied_attempt_is_unknown() {
+    let applied = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (a, c) = (applied.clone(), calls.clone());
+    let port = fake_dynamodb(handler(move |op, _| match op {
+        "TransactWriteItems" if c.fetch_add(1, Ordering::SeqCst) == 0 => {
+            a.fetch_add(1, Ordering::SeqCst); // applied...
+            Reply::Err(500, "InternalServerError", json!({})) // ...but answered 500
+        }
+        _ => Reply::Err(400, "AccessDeniedException", json!({})), // write permission revoked
+    }))
+    .await;
+    let out = store(port, 3).fenced(&guard(), a_put()).await;
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+    assert!(matches!(out, FencedOutcome::Unknown(_)), "{out:?}");
+}
+
+/// The same for a cancelled transaction after a retry: `Retry` promises
+/// nothing was applied, which an earlier attempt may have broken.
+#[tokio::test]
+async fn a_fenced_write_cancelled_after_a_retry_is_unknown() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let port = fake_dynamodb(handler(move |op, _| match op {
+        "TransactWriteItems" if c.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Reply::Err(500, "InternalServerError", json!({}))
+        }
+        _ => Reply::Err(
+            400,
+            "TransactionCanceledException",
+            json!({"CancellationReasons": [{"Code": "None"}, {"Code": "TransactionConflict"}]}),
+        ),
+    }))
+    .await;
+    let out = store(port, 3).fenced(&guard(), a_put()).await;
+    assert!(matches!(out, FencedOutcome::Unknown(_)), "{out:?}");
+}
+
+/// Issue #2 for `cas`: the put is applied but answered 500, and the retry
+/// is denied. The record is in the table, so `cas` must say `Unknown`.
+#[tokio::test]
+async fn a_cas_denied_after_an_applied_attempt_is_unknown() {
+    let table: Arc<Mutex<Option<Value>>> = Arc::default();
+    let puts = Arc::new(AtomicUsize::new(0));
+    let (t, p) = (table.clone(), puts.clone());
+    let port = fake_dynamodb(handler(move |op, body| match op {
+        "PutItem" if p.fetch_add(1, Ordering::SeqCst) == 0 => {
+            *t.lock().unwrap() = Some(body["Item"].clone()); // applied...
+            Reply::Err(500, "InternalServerError", json!({})) // ...but answered 500
+        }
+        "PutItem" => Reply::Err(400, "AccessDeniedException", json!({})),
+        _ => match &*t.lock().unwrap() {
+            Some(i) => Reply::Ok(json!({ "Item": i })),
+            None => Reply::Ok(json!({})),
+        },
+    }))
+    .await;
+    let s = store(port, 3);
+    let out = s.cas("k", None, record(1, 1, 1, 5)).await;
+    assert!(matches!(out, CasOutcome::Unknown(_)), "{out:?}");
+    assert!(s.read("k").await.unwrap().is_some(), "the put was applied");
+}
+
+/// A fatal error on the only attempt is still `Fatal`: nothing was sent
+/// before it.
+#[tokio::test]
+async fn a_fatal_error_on_the_first_attempt_is_still_fatal() {
+    let port = fake_dynamodb(handler(|_, _| {
+        Reply::Err(400, "AccessDeniedException", json!({}))
+    }))
+    .await;
+    let s = store(port, 3);
+    assert!(matches!(
+        s.cas("k", None, record(1, 1, 1, 5)).await,
+        CasOutcome::Fatal(_)
+    ));
+    assert!(matches!(
+        s.fenced(&guard(), a_put()).await,
+        FencedOutcome::Fatal(_)
+    ));
+}

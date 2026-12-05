@@ -182,7 +182,7 @@ The outcome is a `FencedOutcome`:
 | `Rejected` | the lock record no longer names this session; nothing was applied | stop: you have lost the lock |
 | `Retry(msg)` | nothing was applied, for a reason unrelated to the lock (a conflicting transaction, a condition of your own failing, throttling) | retry if that makes sense |
 | `Unknown(msg)` | the writes may or may not have been applied (a timeout, a lost response) | read the data before retrying; a retry is fenced too |
-| `Fatal(msg)` | a configuration or permission error | fix it |
+| `Fatal(msg)` | a configuration or permission error; nothing was applied | fix it |
 
 **There is no fenced read.** Reads of your data are not checked against the
 lock. A read taken while holding the lock can be stale by the time you act
