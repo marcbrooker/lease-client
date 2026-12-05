@@ -53,6 +53,8 @@ pub enum Answer {
     Error(&'static str),
     /// Close the connection without answering.
     Drop,
+    /// Keep the connection open and never answer again (a black hole).
+    Hang,
 }
 
 /// Decides the answer to each statement, from its SQL text. Called once
@@ -243,6 +245,7 @@ async fn conn(mut sock: TcpStream, script: Script, log: Log) {
                         failed = true;
                     }
                     Answer::Drop => return,
+                    Answer::Hang => std::future::pending::<()>().await,
                 }
             }
             b'C' if !failed => out.extend(msg(b'3', &[])),
@@ -259,6 +262,7 @@ async fn conn(mut sock: TcpStream, script: Script, log: Log) {
                 log.lock().unwrap().push(q.clone());
                 match script(&q, false) {
                     Answer::Drop => return,
+                    Answer::Hang => std::future::pending::<()>().await,
                     Answer::Error(code) => {
                         out.extend(error(code));
                         in_tx = false;

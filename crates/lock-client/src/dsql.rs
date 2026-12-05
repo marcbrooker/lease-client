@@ -1531,4 +1531,156 @@ mod faults {
             log.lock().unwrap()
         );
     }
+
+    // Black-hole tests: for every store call, a server that takes the
+    // statement and never answers, keeping the connection open. Every call
+    // must return within its bound, and the store must work again once the
+    // server answers. Connects that stall are `tests/dsql_connect_stall.rs`.
+
+    /// A lock table that is free, takes every write, and hangs every
+    /// statement for which `dark` says so. Reconnects reach the same server.
+    async fn black_hole(
+        dark: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> (DsqlStore, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let on = Arc::new(AtomicBool::new(false));
+        let o = on.clone();
+        let (port, _) = start(Arc::new(move |sql: &str, describe: bool| {
+            if !describe && o.load(SeqCst) && dark(sql) {
+                Answer::Hang
+            } else if sql.starts_with("SELECT") {
+                Answer::Rows(vec![])
+            } else {
+                Answer::Count(1)
+            }
+        }))
+        .await;
+        let sdk = SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let mut s = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks").unwrap();
+        s.conn.set_connector(Arc::new(move || {
+            Box::pin(async move {
+                let mut cfg = tokio_postgres::Config::new();
+                cfg.host("127.0.0.1")
+                    .port(port)
+                    .user("lock_client")
+                    .dbname("postgres")
+                    .ssl_mode(tokio_postgres::config::SslMode::Disable);
+                let (client, conn) = cfg
+                    .connect(tokio_postgres::NoTls)
+                    .await
+                    .map_err(|e| StoreError::Transient(e.to_string()))?;
+                tokio::spawn(conn);
+                Ok(client)
+            })
+        }));
+        (s, on)
+    }
+
+    fn black_hole_cfg() -> crate::Config {
+        crate::Config {
+            lease: Duration::from_secs(4),
+            max_clock_rate_error_ppm: 1_000,
+            max_pause: Duration::from_millis(200),
+            heartbeat_period: Duration::from_secs(1),
+            rpc_timeout: Duration::from_millis(500),
+            retry_backoff: Duration::from_millis(50),
+        }
+    }
+
+    /// Runs `f`, and fails unless it returns within `bound`.
+    async fn within<T>(what: &str, bound: Duration, f: impl std::future::Future<Output = T>) -> T {
+        let start = tokio::time::Instant::now();
+        match tokio::time::timeout(bound, f).await {
+            Ok(v) => v,
+            Err(_) => panic!(
+                "{what} into a black hole had not returned after {:?}",
+                start.elapsed()
+            ),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn black_hole_read_and_acquire_return_and_the_store_recovers() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (s, dark) = black_hole(|_| true).await;
+        let client = crate::LockClient::with_owner(s, black_hole_cfg(), ME).unwrap();
+        dark.store(true, SeqCst);
+        let r = within("read", Duration::from_secs(2), client.read("k")).await;
+        assert!(r.is_err(), "read: {r:?}");
+        let wait = Duration::from_secs(1);
+        let r = within("acquire", Duration::from_secs(3), client.acquire("k", wait)).await;
+        assert!(matches!(r, Ok(None) | Err(_)), "acquire: {r:?}");
+        dark.store(false, SeqCst);
+        let wait = Duration::from_secs(8);
+        let l = within(
+            "acquire after",
+            Duration::from_secs(10),
+            client.acquire("k", wait),
+        )
+        .await;
+        assert!(matches!(l, Ok(Some(_))), "the store did not recover: {l:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn black_hole_heartbeats_end_the_lease_and_release_returns() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (s, dark) = black_hole(|_| true).await;
+        let client = crate::LockClient::with_owner(s, black_hole_cfg(), ME).unwrap();
+        let wait = Duration::from_secs(1);
+        let mut lease = client.acquire("k", wait).await.unwrap().unwrap();
+        dark.store(true, SeqCst);
+        let st = within("heartbeats", Duration::from_secs(8), lease.wait_lost()).await;
+        assert_ne!(st, crate::LeaseStatus::Held);
+        assert!(!lease.is_valid() && lease.guard().is_none(), "{st:?}");
+        let _ = within("release", Duration::from_secs(2), lease.release()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn black_hole_release_returns() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (s, dark) = black_hole(|_| true).await;
+        let client = crate::LockClient::with_owner(s, black_hole_cfg(), ME).unwrap();
+        let wait = Duration::from_secs(1);
+        let lease = client.acquire("k", wait).await.unwrap().unwrap();
+        dark.store(true, SeqCst);
+        // Best-effort: times out at rpc_timeout and returns.
+        let _ = within("release", Duration::from_secs(2), lease.release()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn black_hole_fenced_before_commit_is_retry_and_at_commit_unknown() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let guard = FenceGuard {
+            key: "k".into(),
+            owner: ME,
+            fence: 3,
+        };
+        // Silent from the start of the transaction: nothing can commit.
+        let (s, dark) = black_hole(|_| true).await;
+        dark.store(true, SeqCst);
+        let out = within("fenced", Duration::from_secs(7), s.fenced(&guard, &[])).await;
+        assert!(
+            matches!(out, FencedOutcome::Retry(_)),
+            "silent before COMMIT: {out:?}"
+        );
+        // Silent only at COMMIT: it may have committed.
+        let (s, dark) = black_hole(|sql| sql.starts_with("COMMIT")).await;
+        dark.store(true, SeqCst);
+        let out = within("fenced", Duration::from_secs(7), s.fenced(&guard, &[])).await;
+        assert!(
+            matches!(out, FencedOutcome::Unknown(_)),
+            "silent at COMMIT: {out:?}"
+        );
+        // The connection was discarded: the next call works.
+        dark.store(false, SeqCst);
+        let out = within(
+            "fenced after",
+            Duration::from_secs(7),
+            s.fenced(&guard, &[]),
+        )
+        .await;
+        assert_eq!(out, FencedOutcome::Applied);
+    }
 }

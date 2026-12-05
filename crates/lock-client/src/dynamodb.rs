@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aws_sdk_dynamodb::config::interceptors::BeforeTransmitInterceptorContextRef;
 use aws_sdk_dynamodb::config::{ConfigBag, Intercept, RuntimeComponents};
@@ -79,6 +80,8 @@ pub struct DynamoStore {
     client: Client,
     table: String,
     key_attr: String,
+    /// How long `fenced` waits for DynamoDB, SDK retries included.
+    fenced_timeout: Duration,
 }
 
 /// How many times `cas` sends a write again after `TransactionConflictException`,
@@ -136,6 +139,7 @@ impl DynamoStore {
             client,
             table: table.into(),
             key_attr: "key".to_string(),
+            fenced_timeout: Duration::from_secs(5),
         }
     }
 
@@ -154,6 +158,16 @@ impl DynamoStore {
             "the key attribute {attr:?} is a lock record field"
         );
         self.key_attr = attr;
+        self
+    }
+
+    /// How long [`DynamoStore::fenced`] waits for DynamoDB's answer, the
+    /// SDK's retries included, before returning [`FencedOutcome::Unknown`].
+    /// The default is 5 s. Without a bound, an endpoint or path that
+    /// accepts the request and never answers would hold the caller for as
+    /// long as the SDK's own timeouts allow, minutes by default.
+    pub fn with_fenced_timeout(mut self, limit: Duration) -> Self {
+        self.fenced_timeout = limit;
         self
     }
 
@@ -222,15 +236,25 @@ impl DynamoStore {
         let mut all = vec![TransactWriteItem::builder().condition_check(check).build()];
         all.extend(items);
         let attempts = Attempts::default();
-        let out = self.fenced_outcome(
-            self.client
-                .transact_write_items()
-                .set_transact_items(Some(all))
-                .customize()
-                .interceptor(attempts.clone())
-                .send()
-                .await,
-        );
+        let send = self
+            .client
+            .transact_write_items()
+            .set_transact_items(Some(all))
+            .customize()
+            .interceptor(attempts.clone())
+            .send();
+        // The application calls `fenced` directly, so no `rpc_timeout` bounds
+        // it, and the SDK's defaults leave an unanswered request waiting for
+        // minutes. A request that runs out of time may have been applied.
+        let out = match tokio::time::timeout(self.fenced_timeout, send).await {
+            Ok(r) => self.fenced_outcome(r),
+            Err(_) => {
+                return FencedOutcome::Unknown(format!(
+                    "no answer within the fenced timeout {:?}",
+                    self.fenced_timeout
+                ))
+            }
+        };
         // `Rejected` is settled too: a retry is checked as a new request once
         // its `ClientRequestToken` is more than 10 minutes old, so a lock
         // check that fails on a retry says nothing about an earlier attempt

@@ -34,6 +34,8 @@ enum Reply {
     Err(u16, &'static str, Value),
     /// Close the connection without answering.
     Drop,
+    /// Keep the connection open and never answer (a black hole).
+    Hang,
 }
 
 type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
@@ -102,6 +104,11 @@ async fn serve(mut sock: TcpStream, handler: Handler) {
                 (status, v)
             }
             Reply::Drop => return,
+            Reply::Hang => {
+                let _keep_open = sock;
+                std::future::pending::<()>().await;
+                return;
+            }
         };
         let text = json.to_string();
         let resp = format!(
@@ -992,4 +999,113 @@ async fn heartbeats_that_meet_the_holders_own_transactions_do_not_expire_the_lea
         puts.load(Ordering::SeqCst) - 1
     );
     assert_eq!(lease.status(), LeaseStatus::Held, "{ctx}");
+}
+
+// Black-hole tests: for every store call, a DynamoDB endpoint that accepts
+// the request and never answers, keeping the connection open. Every call
+// must still return within its bound, and the store must work again once
+// the endpoint answers. Real time, short leases.
+
+fn black_hole_cfg() -> Config {
+    Config {
+        lease: Duration::from_secs(4),
+        max_clock_rate_error_ppm: 1_000,
+        max_pause: Duration::from_millis(200),
+        heartbeat_period: Duration::from_secs(1),
+        rpc_timeout: Duration::from_millis(500),
+        retry_backoff: Duration::from_millis(50),
+    }
+}
+
+/// A one-item table that hangs every request while `dark` is set.
+async fn black_hole() -> (DynamoStore, Arc<std::sync::atomic::AtomicBool>) {
+    let (table, _, _) = one_item_table(false);
+    let dark = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = dark.clone();
+    let port = fake_dynamodb(handler(move |op, body| {
+        if d.load(Ordering::SeqCst) {
+            Reply::Hang
+        } else {
+            table(op, body)
+        }
+    }))
+    .await;
+    (store(port, 3), dark)
+}
+
+/// Runs `f`, and fails unless it returns within `bound`.
+async fn within<T>(what: &str, bound: Duration, f: impl std::future::Future<Output = T>) -> T {
+    let start = tokio::time::Instant::now();
+    match tokio::time::timeout(bound, f).await {
+        Ok(v) => v,
+        Err(_) => panic!(
+            "{what} into a black hole had not returned after {:?}",
+            start.elapsed()
+        ),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn black_hole_read_and_acquire_return_and_the_store_recovers() {
+    let (s, dark) = black_hole().await;
+    let client = LockClient::with_owner(s, black_hole_cfg(), 1).unwrap();
+    dark.store(true, Ordering::SeqCst);
+    // read: one request, bounded by rpc_timeout.
+    let r = within("read", Duration::from_secs(2), client.read("k")).await;
+    assert!(r.is_err(), "read: {r:?}");
+    // acquire: reads and writes, bounded by wait + rpc_timeout (P8).
+    let wait = Duration::from_secs(1);
+    let r = within("acquire", Duration::from_secs(3), client.acquire("k", wait)).await;
+    assert!(matches!(r, Ok(None) | Err(_)), "acquire: {r:?}");
+    dark.store(false, Ordering::SeqCst);
+    let wait = Duration::from_secs(8);
+    let l = within(
+        "acquire after",
+        Duration::from_secs(10),
+        client.acquire("k", wait),
+    )
+    .await;
+    assert!(matches!(l, Ok(Some(_))), "the store did not recover: {l:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn black_hole_heartbeats_end_the_lease_and_release_returns() {
+    let (s, dark) = black_hole().await;
+    let client = LockClient::with_owner(s, black_hole_cfg(), 1).unwrap();
+    let wait = Duration::from_secs(1);
+    let mut lease = client.acquire("k", wait).await.unwrap().unwrap();
+    dark.store(true, Ordering::SeqCst);
+    // Heartbeats (cas) and their resolving reads go unanswered: the lease
+    // must end within about one lease, not stay Held.
+    let st = within("heartbeats", Duration::from_secs(8), lease.wait_lost()).await;
+    assert_ne!(st, LeaseStatus::Held);
+    assert!(!lease.is_valid() && lease.guard().is_none(), "{st:?}");
+    let _ = within("release", Duration::from_secs(2), lease.release()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn black_hole_release_returns() {
+    let (s, dark) = black_hole().await;
+    let client = LockClient::with_owner(s, black_hole_cfg(), 1).unwrap();
+    let wait = Duration::from_secs(1);
+    let lease = client.acquire("k", wait).await.unwrap().unwrap();
+    dark.store(true, Ordering::SeqCst);
+    // The release write is never answered. Release is best-effort: it times
+    // out at rpc_timeout and returns (`Ok`: sent; the lock expires).
+    let _ = within("release", Duration::from_secs(2), lease.release()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn black_hole_fenced_returns_unknown() {
+    let (s, dark) = black_hole().await;
+    dark.store(true, Ordering::SeqCst);
+    // Called by the application, not the driver: no rpc_timeout around it,
+    // so the store's own fenced timeout (5 s) must end it.
+    let out = within(
+        "fenced",
+        Duration::from_secs(7),
+        s.fenced(&guard(), a_put()),
+    )
+    .await;
+    assert!(matches!(out, FencedOutcome::Unknown(_)), "fenced: {out:?}");
 }

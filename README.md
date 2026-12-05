@@ -982,6 +982,16 @@ produces a counterexample:
   for other reasons, and server errors or a lost response to `Unknown`. A
   fenced write that puts, updates or deletes in the lock table (by name or
   ARN) is refused without a request; a condition check there is allowed.
+- **Black holes** (`black_hole_*` in `tests/dynamodb_faults.rs` and in
+  `src/dsql.rs`'s `faults` module; stalled connects in
+  `tests/dsql_connect_stall.rs`). For every store call (`read`, an
+  acquire's writes, heartbeats, `release`, `fenced`), the endpoint takes the
+  request and never answers, with the connection left open. Each call must
+  return within its bound: `rpc_timeout` for the driver's calls, the end of
+  the lease for heartbeats, the store's fenced timeout for `fenced` (5 s by
+  default; `Retry` if DSQL's `COMMIT` was not sent, else `Unknown`). The
+  store must work again once the endpoint answers. They found that
+  `DynamoStore::fenced` had no bound, now `with_fenced_timeout`.
 - **DSQL error handling** (`src/dsql.rs`, module `faults`, 13 tests, run with
   `--features dsql`, no cluster). The real `DsqlStore` and tokio-postgres
   talk to a scripted Postgres server on 127.0.0.1 (`src/dsql_fake_pg.rs`)
