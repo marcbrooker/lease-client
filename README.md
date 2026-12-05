@@ -578,6 +578,16 @@ Separately:
   This is the part of the refinement's event hypothesis `E` that the
   adapter decides; reading the record and classifying the error are
   tested.
+- **A retried call never says "not applied"** (`settle_spec`,
+  `settle_sound`). `lock_core::settle`, which the DynamoDB adapter uses to
+  settle an outcome after the SDK's retries, reports "not applied" only
+  for a call that made one attempt and was told so, and "applied" only
+  when the last attempt applied. `settle_sound` states it over any list of
+  attempts in which only the last answer is trusted: "not applied" means no
+  attempt took effect, and "applied" that one did (spec 1.4). Counting the
+  attempts, and mapping each SDK error to an answer, are tested
+  (`every_cas_outcome_keeps_its_promise`,
+  `every_fenced_outcome_keeps_its_promise`).
 - **The hold window** (`hold_window_spec`). `lock_core::hold_window`, which
   `Config::hold` uses, never overflows and returns exactly the largest whole
   number of milliseconds `H` with `(H + 1)/(1 - ρ) + δ <= (L - 1)/(1 + ρ)`:
@@ -649,6 +659,7 @@ to fail:
 | `write-after-lease` | write a millisecond after the lease ends, not at its end | `may_write_spec` |
 | `heartbeat-fits-no-rate` | drop the clock rate error from the heartbeat rule | `heartbeat_fits_spec` |
 | `condition-never-holds` | report every write that did not apply as `Conflict` | `condition_holds_spec` |
+| `settle-ignores-retries` | report "not applied" after a retry (issue #2) | `settle_spec` |
 | `heartbeat-wrong-fence` | send a heartbeat with another session's fence (Veil model) | `owner_only`, model check 1 |
 
 **Fencing at every size, along every run** (`verification/refinement`,

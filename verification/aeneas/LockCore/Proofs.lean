@@ -630,6 +630,55 @@ theorem condition_holds_spec (expect : Option Std.U64) (current : Option Record)
   unfold condition_holds
   cases expect <;> cases current <;> simp [eq_comm]
 
+/-! ### What a store call may report (spec 1.4) -/
+
+/-- `settle` reports "not applied" only for a call that made one attempt,
+whose answer was "not applied"; it reports "applied" exactly when the last
+attempt was applied. -/
+theorem settle_spec (n : Std.U32) (last : Attempt) :
+    settle n last ⦃ r =>
+      (r = .NotApplied ↔ last = .NotApplied ∧ n.val = 1) ∧
+      (r = .Applied ↔ last = .Applied) ⦄ := by
+  unfold settle
+  cases last <;> simp
+  split <;> simp_all
+
+/-- One attempt of a store call: what the store answered, and whether the
+write took effect in that attempt. -/
+structure Try where
+  shown : Attempt
+  took : Bool
+
+/-- An answer that does not lie: "applied" means the attempt took effect,
+"not applied" that it did not. `Unknown` promises nothing. -/
+def Try.honest (t : Try) : Prop :=
+  (t.shown = .Applied → t.took = true) ∧ (t.shown = .NotApplied → t.took = false)
+
+/-- **`settle` is sound.** Take any call: a list of attempts, of which only
+the last answer is known to be honest. An earlier attempt was retried after
+an error, and an error can come after the write took effect, so each earlier
+attempt may or may not have taken effect, whatever it showed. Then if
+`settle` says "not applied", no attempt took effect; and if it says
+"applied", some attempt did. -/
+theorem settle_sound (h : List Try) (hne : h ≠ []) (hlast : (h.getLast hne).honest)
+    (n : Std.U32) (hn : n.val = h.length) :
+    settle n (h.getLast hne).shown ⦃ r =>
+      (r = .NotApplied → ∀ t ∈ h, t.took = false) ∧
+      (r = .Applied → ∃ t ∈ h, t.took = true) ⦄ := by
+  apply WP.spec_mono (settle_spec n _)
+  rintro r ⟨hna, ha⟩
+  refine ⟨fun hr => ?_, fun hr => ?_⟩
+  · obtain ⟨hshown, h1⟩ := hna.mp hr
+    -- One attempt: the list is just the last one.
+    match h, hne, hlast, hshown, h1, hn with
+    | [t], _, hl, hs, _, _ =>
+      intro t' ht'
+      simp at ht'
+      subst ht'
+      exact hl.2 (by simpa using hs)
+    | _ :: _ :: _, _, _, _, h1, hn => simp at hn; omega
+  · exact ⟨h.getLast hne, List.getLast_mem hne, hlast.1 (ha.mp hr)⟩
+
 /-! ### The holder: heartbeat and release -/
 
 @[progress]

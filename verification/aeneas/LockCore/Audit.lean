@@ -24,3 +24,5 @@ import LockCore.Takeover
 #print axioms LockCore.condition_holds_spec
 #print axioms LockCore.observe_spec
 #print axioms LockCore.own_write_spec
+#print axioms LockCore.settle_spec
+#print axioms LockCore.settle_sound

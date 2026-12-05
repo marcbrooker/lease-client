@@ -138,7 +138,10 @@ So a definite "not applied" (`Fatal`, `Retry`, `Rejected`) needs every
 attempt to be known not to have applied. On DynamoDB that holds only when the
 SDK sent the request once: after a retry, an error on the last attempt says
 nothing about the attempts before it, and the outcome is `Unknown` (issue
-#2). On DSQL, a server error on an autocommit `cas` statement other than an
+#2). The adapter settles each outcome with `lock_core::settle`, proved in
+Lean (`settle_spec`; `settle_sound` shows that over any list of attempts in
+which only the last answer is trusted, "not applied" means no attempt took
+effect). On DSQL, a server error on an autocommit `cas` statement other than an
 OCC abort (`40001`) can come after the commit, so `cas` reads the record
 back; if that read fails, the outcome is `Unknown`, not the read's error.
 

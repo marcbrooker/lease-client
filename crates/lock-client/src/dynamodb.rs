@@ -44,10 +44,16 @@ use crate::FenceGuard;
 struct Attempts(Arc<AtomicU32>);
 
 impl Attempts {
-    /// True if the SDK sent the request more than once, so an earlier
-    /// attempt may have been applied whatever the last one was told.
-    fn retried(&self) -> bool {
-        self.0.load(Ordering::SeqCst) > 1
+    fn count(&self) -> u32 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Whether a "not applied" from the last attempt still holds for the
+    /// whole call (`lock_core::settle`, proved in Lean): only if the SDK
+    /// sent the request once.
+    fn not_applied_holds(&self) -> bool {
+        lock_core::settle(self.count(), lock_core::Attempt::NotApplied)
+            == lock_core::Attempt::NotApplied
     }
 }
 
@@ -220,10 +226,10 @@ impl DynamoStore {
                 .await,
         );
         match out {
-            FencedOutcome::Fatal(m) | FencedOutcome::Retry(m) if attempts.retried() => {
+            FencedOutcome::Fatal(m) | FencedOutcome::Retry(m) if !attempts.not_applied_holds() => {
                 FencedOutcome::Unknown(format!(
                     "{m} (after {} attempts: an earlier one may have been applied)",
-                    attempts.0.load(Ordering::SeqCst)
+                    attempts.count()
                 ))
             }
             out => out,
@@ -328,9 +334,9 @@ impl Store for DynamoStore {
             req.customize().interceptor(attempts.clone()).send().await,
         );
         match out {
-            CasOutcome::Fatal(m) if attempts.retried() => CasOutcome::Unknown(format!(
+            CasOutcome::Fatal(m) if !attempts.not_applied_holds() => CasOutcome::Unknown(format!(
                 "{m} (after {} attempts: an earlier one may have been applied)",
-                attempts.0.load(Ordering::SeqCst)
+                attempts.count()
             )),
             out => out,
         }

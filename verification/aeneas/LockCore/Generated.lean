@@ -455,7 +455,7 @@ def abandon (release : Bool) : Result (State × Command) := do
   else ok (State.Idle, Command.Expired)
 
 /-- [lock_core::lease_start]:
-    Source: 'crates/lock-core/src/lib.rs', lines 918:0-925:1
+    Source: 'crates/lock-core/src/lib.rs', lines 950:0-957:1
     Visibility: public -/
 def lease_start (s : State) : Result (Option Std.U64) := do
   match s with
@@ -470,7 +470,7 @@ def lease_start (s : State) : Result (Option Std.U64) := do
   | State.Releasing => ok none
 
 /-- [lock_core::is_valid]:
-    Source: 'crates/lock-core/src/lib.rs', lines 910:0-915:1
+    Source: 'crates/lock-core/src/lib.rs', lines 942:0-947:1
     Visibility: public -/
 def is_valid (cfg : Config) (s : State) (now : Std.U64) : Result Bool := do
   let o ← lease_start s
@@ -841,8 +841,49 @@ def condition_holds
     | none => ok false
     | some r => ok (r.version = v)
 
+/-- [lock_core::Attempt]
+    Source: 'crates/lock-core/src/lib.rs', lines 912:0-919:1
+    Visibility: public -/
+@[discriminant isize]
+inductive Attempt where
+| Applied : Attempt
+| NotApplied : Attempt
+| Unknown : Attempt
+
+/-- [lock_core::{impl core::clone::Clone for lock_core::Attempt}::clone]:
+    Source: 'crates/lock-core/src/lib.rs', lines 910:9-910:14
+    Visibility: public -/
+def Attempt.Insts.CoreCloneClone.clone (self : Attempt) : Result Attempt := do
+  ok self
+
+/-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Attempt}]
+    Source: 'crates/lock-core/src/lib.rs', lines 910:9-910:14 -/
+@[reducible]
+def Attempt.Insts.CoreCloneClone : core.clone.Clone Attempt := {
+  clone := Attempt.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Attempt}]
+    Source: 'crates/lock-core/src/lib.rs', lines 910:16-910:20 -/
+@[reducible]
+def Attempt.Insts.CoreMarkerCopy : core.marker.Copy Attempt := {
+  cloneInst := Attempt.Insts.CoreCloneClone
+}
+
+/-- [lock_core::settle]:
+    Source: 'crates/lock-core/src/lib.rs', lines 927:0-939:1
+    Visibility: public -/
+def settle (attempts : Std.U32) (last : Attempt) : Result Attempt := do
+  match last with
+  | Attempt.Applied => ok Attempt.Applied
+  | Attempt.NotApplied =>
+    if attempts = 1#u32
+    then ok Attempt.NotApplied
+    else ok Attempt.Unknown
+  | Attempt.Unknown => ok Attempt.Unknown
+
 /-- [lock_core::fence]:
-    Source: 'crates/lock-core/src/lib.rs', lines 931:0-938:1
+    Source: 'crates/lock-core/src/lib.rs', lines 963:0-970:1
     Visibility: public -/
 def fence (s : State) : Result (Option Std.U64) := do
   match s with

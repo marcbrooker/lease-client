@@ -906,6 +906,38 @@ pub fn condition_holds(expect: Option<u64>, current: Option<Record>) -> bool {
     }
 }
 
+/// What one attempt of a store call showed about the call's write.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+pub enum Attempt {
+    /// This attempt applied the write.
+    Applied,
+    /// This attempt certainly did not apply the write.
+    NotApplied,
+    /// This attempt may or may not have applied the write.
+    Unknown,
+}
+
+/// What a store call may report about its write, from the number of
+/// attempts it made (an SDK's retries included) and what the last one
+/// showed (spec 1.4). An attempt is retried only after an error, and an
+/// error can come after the write took effect, so "not applied" holds only
+/// for a call that made a single attempt; after a retry it is `Unknown`.
+/// Proved in Lean (`settle_spec`, `settle_sound`).
+pub fn settle(attempts: u32, last: Attempt) -> Attempt {
+    match last {
+        Attempt::Applied => Attempt::Applied,
+        Attempt::NotApplied => {
+            if attempts == 1 {
+                Attempt::NotApplied
+            } else {
+                Attempt::Unknown
+            }
+        }
+        Attempt::Unknown => Attempt::Unknown,
+    }
+}
+
 /// True while the holder may act on its lease (spec 3.2).
 pub fn is_valid(cfg: Config, s: State, now: Millis) -> bool {
     match lease_start(s) {

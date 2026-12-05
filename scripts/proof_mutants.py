@@ -178,6 +178,14 @@ MUTANTS = [
         ["condition_holds_spec"],
     ),
     Mutant(
+        "settle-ignores-retries",
+        "a retried call that last saw 'not applied' reports 'not applied' (issue #2)",
+        "aeneas", CORE,
+        "            if attempts == 1 {",
+        "            if attempts >= 1 {",
+        ["settle_spec"],
+    ),
+    Mutant(
         "heartbeat-wrong-fence",
         "a heartbeat carries a fence other than its session's (P4)",
         "veil", MODEL,
