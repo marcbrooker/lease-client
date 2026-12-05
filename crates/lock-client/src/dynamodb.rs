@@ -81,6 +81,11 @@ pub struct DynamoStore {
     key_attr: String,
 }
 
+/// How many times `cas` sends a write again after `TransactionConflictException`,
+/// and the first delay, doubled each time (10, 20, 40, 80 ms).
+const CONFLICT_RETRIES: u32 = 4;
+const CONFLICT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(5);
+
 const FATAL_CODES: &[&str] = &[
     "ResourceNotFoundException",
     "ValidationException",
@@ -339,8 +344,32 @@ impl Store for DynamoStore {
                 .expression_attribute_names("#v", codec::VERSION)
                 .expression_attribute_values(":v", AttributeValue::N(ver.to_string())),
         };
-        let attempts = Attempts::default();
-        let r = req.customize().interceptor(attempts.clone()).send().await;
+        // A `PutItem` on an item that an ongoing transaction includes is
+        // rejected with `TransactionConflictException`, and every `fenced`
+        // transaction includes the lock item as a `ConditionCheck`, so a
+        // holder's own fenced writes can make its heartbeat meet one. The SDK
+        // does not retry it. Sent once, it was certainly not applied, so send
+        // it again a few times, briefly apart (issue #9); otherwise it would
+        // be `Unknown` and the next heartbeat a whole period away. The
+        // driver's `rpc_timeout` still bounds the call.
+        let mut conflicts = 0;
+        let (r, attempts) = loop {
+            let attempts = Attempts::default();
+            let r = req
+                .clone()
+                .customize()
+                .interceptor(attempts.clone())
+                .send()
+                .await;
+            let conflict = matches!(&r, Err(SdkError::ServiceError(se))
+                if se.err().code() == Some("TransactionConflictException"));
+            if conflict && attempts.not_applied_holds() && conflicts < CONFLICT_RETRIES {
+                conflicts += 1;
+                tokio::time::sleep(CONFLICT_BACKOFF * (1 << conflicts)).await;
+                continue;
+            }
+            break (r, attempts);
+        };
         // A "not applied" from the last attempt holds for the call only if
         // the SDK sent it once (`lock_core::settle`).
         let certain = attempts.not_applied_holds();

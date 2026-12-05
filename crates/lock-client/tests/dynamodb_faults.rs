@@ -938,3 +938,58 @@ async fn a_fenced_write_rejected_after_an_applied_attempt_is_unknown() {
     assert_eq!(f.applied, 1, "{ctx}");
     assert!(matches!(out, FencedOutcome::Unknown(_)), "{ctx}");
 }
+
+/// Issue #9. A holder with the default `Config` that sends a fenced write every
+/// 100 ms. Every fenced transaction includes the lock item, as a
+/// `ConditionCheck`, and DynamoDB rejects a `PutItem` on an item that an
+/// ongoing transaction includes with `TransactionConflictException`. The
+/// fake gives that answer to the first `PutItem` of every heartbeat, would
+/// apply one sent again within a second, and answers every request at once.
+/// The store is never unreachable, so the lease must not end `Expired`.
+#[tokio::test(start_paused = true)]
+async fn heartbeats_that_meet_the_holders_own_transactions_do_not_expire_the_lease() {
+    let (table, _, _) = one_item_table(false);
+    let (puts, rejected) = (Arc::new(AtomicUsize::new(0)), Mutex::new(None));
+    let p = puts.clone();
+    let port = fake_dynamodb(handler(move |op, body| match op {
+        "TransactWriteItems" => Reply::Ok(json!({})),
+        // The first PutItem is the acquire; the later ones are heartbeats.
+        "PutItem" if p.fetch_add(1, Ordering::SeqCst) > 0 => {
+            let now = tokio::time::Instant::now();
+            match rejected.lock().unwrap().replace(now) {
+                Some(t) if now - t < Duration::from_secs(1) => table(op, body),
+                _ => Reply::Err(400, "TransactionConflictException", json!({})),
+            }
+        }
+        _ => table(op, body),
+    }))
+    .await;
+    let client = LockClient::with_owner(store(port, 3), Config::default(), 1)
+        .unwrap()
+        .with_tokio_clock();
+    let lease = client
+        .acquire("k", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let t0 = tokio::time::Instant::now();
+    let (mut applied, mut invalid_at) = (0, None);
+    while lease.status() == LeaseStatus::Held && t0.elapsed() < Duration::from_secs(30) {
+        if let Some(g) = lease.guard() {
+            let out = client.store().fenced(&g, a_put()).await;
+            applied += usize::from(matches!(out, FencedOutcome::Applied));
+        }
+        if !lease.is_valid() && invalid_at.is_none() {
+            invalid_at = Some(t0.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ctx = format!(
+        "{:?} after {:.1?}, is_valid() false from {invalid_at:.1?}; {} heartbeat PutItems, \
+         {applied} fenced writes Applied",
+        lease.status(),
+        t0.elapsed(),
+        puts.load(Ordering::SeqCst) - 1
+    );
+    assert_eq!(lease.status(), LeaseStatus::Held, "{ctx}");
+}
