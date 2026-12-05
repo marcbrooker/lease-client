@@ -753,7 +753,7 @@ fn fenced_fake(state: Arc<Mutex<Fake>>) -> Handler {
             .unwrap_or("")
             .to_string();
         let seen = !token.is_empty() && f.tokens.contains(&token);
-        let mut apply = |f: &mut Fake| {
+        let apply = |f: &mut Fake| {
             if !seen && f.lock_held {
                 f.applied += 1;
                 if !token.is_empty() {

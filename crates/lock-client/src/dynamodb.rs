@@ -14,20 +14,9 @@
 //!   succeed. The SDK's own retries are left on: a retry that conflicts with
 //!   the client's own earlier write is recognised by its writer nonce (spec
 //!   3.1 step 5, Veil mutation 7).
-//! - An outcome that says nothing was applied (`Fatal`, and for `fenced`
-//!   also `Retry`) holds only for a request the SDK sent once. After a
-//!   retry, an earlier attempt may have been applied and answered with an
-//!   error the SDK retried (a 500, a dropped connection), so the outcome is
-//!   `Unknown` instead: the retry's `AccessDeniedException` says nothing
-//!   about the attempt before it (issue #2).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 
-use aws_sdk_dynamodb::config::interceptors::BeforeTransmitInterceptorContextRef;
-use aws_sdk_dynamodb::config::{ConfigBag, Intercept, RuntimeComponents};
-use aws_sdk_dynamodb::error::BoxError;
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_dynamodb::operation::put_item::PutItemError;
 use aws_sdk_dynamodb::types::{
@@ -38,34 +27,6 @@ use aws_sdk_dynamodb::Client;
 use crate::codec::{self, Raw};
 use crate::store::{CasOutcome, FencedOutcome, Store, StoreError, StoredRecord};
 use crate::FenceGuard;
-
-/// Counts the attempts the SDK makes for one request, retries included.
-#[derive(Debug, Clone, Default)]
-struct Attempts(Arc<AtomicU32>);
-
-impl Attempts {
-    /// True if the SDK sent the request more than once, so an earlier
-    /// attempt may have been applied whatever the last one was told.
-    fn retried(&self) -> bool {
-        self.0.load(Ordering::SeqCst) > 1
-    }
-}
-
-impl Intercept for Attempts {
-    fn name(&self) -> &'static str {
-        "lease-client attempt counter"
-    }
-
-    fn read_before_attempt(
-        &self,
-        _: &BeforeTransmitInterceptorContextRef<'_>,
-        _: &RuntimeComponents,
-        _: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
 
 #[derive(Clone)]
 pub struct DynamoStore {
@@ -209,38 +170,13 @@ impl DynamoStore {
         };
         let mut all = vec![TransactWriteItem::builder().condition_check(check).build()];
         all.extend(items);
-        let attempts = Attempts::default();
-        let out = self.fenced_outcome(
-            self.client
-                .transact_write_items()
-                .set_transact_items(Some(all))
-                .customize()
-                .interceptor(attempts.clone())
-                .send()
-                .await,
-        );
-        match out {
-            FencedOutcome::Fatal(m) | FencedOutcome::Retry(m) if attempts.retried() => {
-                FencedOutcome::Unknown(format!(
-                    "{m} (after {} attempts: an earlier one may have been applied)",
-                    attempts.0.load(Ordering::SeqCst)
-                ))
-            }
-            out => out,
-        }
-    }
-
-    fn fenced_outcome(
-        &self,
-        r: Result<
-            aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsOutput,
-            SdkError<
-                aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError,
-                aws_sdk_dynamodb::config::http::HttpResponse,
-            >,
-        >,
-    ) -> FencedOutcome {
-        match r {
+        match self
+            .client
+            .transact_write_items()
+            .set_transact_items(Some(all))
+            .send()
+            .await
+        {
             Ok(_) => FencedOutcome::Applied,
             Err(SdkError::ServiceError(se)) => {
                 let e = se.err();
@@ -322,30 +258,7 @@ impl Store for DynamoStore {
                 .expression_attribute_names("#v", codec::VERSION)
                 .expression_attribute_values(":v", AttributeValue::N(ver.to_string())),
         };
-        let attempts = Attempts::default();
-        let out = Self::cas_outcome(
-            expect,
-            req.customize().interceptor(attempts.clone()).send().await,
-        );
-        match out {
-            CasOutcome::Fatal(m) if attempts.retried() => CasOutcome::Unknown(format!(
-                "{m} (after {} attempts: an earlier one may have been applied)",
-                attempts.0.load(Ordering::SeqCst)
-            )),
-            out => out,
-        }
-    }
-}
-
-impl DynamoStore {
-    fn cas_outcome(
-        expect: Option<u64>,
-        r: Result<
-            aws_sdk_dynamodb::operation::put_item::PutItemOutput,
-            SdkError<PutItemError, aws_sdk_dynamodb::config::http::HttpResponse>,
-        >,
-    ) -> CasOutcome {
-        match r {
+        match req.send().await {
             Ok(_) => CasOutcome::Ok,
             Err(SdkError::ServiceError(se)) => match se.err() {
                 PutItemError::ConditionalCheckFailedException(c) => match c.item() {
