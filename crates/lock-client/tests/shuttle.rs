@@ -74,12 +74,25 @@ fn iterations() -> usize {
 
 /// Runs `f` under the random scheduler and then under PCT, or replays one
 /// schedule from `SHUTTLE_REPLAY`.
+///
+/// PCT sizes its search from its first execution, counting only steps where
+/// two tasks could run, and panics ("test closure did not exercise any
+/// concurrency") if there were none. A test whose first `acquire` fails
+/// returns before it spawns anything, and the store's faults make that
+/// happen in some first executions (`SHUTTLE_RANDOM_SEED=1` reproduces it
+/// for `status_guard_and_validity_agree_across_tasks`). So every execution,
+/// under both schedulers and in a replay, starts a thread that does
+/// nothing, which gives PCT at least one such step.
 fn check(f: impl Fn() + Send + Sync + 'static) {
+    let f = Arc::new(move || {
+        let t = shuttle::thread::spawn(|| {});
+        f();
+        t.join().unwrap();
+    });
     if let Ok(schedule) = std::env::var("SHUTTLE_REPLAY") {
-        shuttle::replay(f, &schedule);
+        shuttle::replay(move || f(), &schedule);
         return;
     }
-    let f = Arc::new(f);
     let g = f.clone();
     shuttle::check_random(move || g(), iterations());
     shuttle::check_pct(move || f(), iterations(), 3);
