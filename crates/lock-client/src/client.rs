@@ -9,6 +9,7 @@
 //! happened, and nonces must be fresh.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -870,6 +871,11 @@ struct Shared {
     /// Why the holder task stopped, if it failed: what a later `release`
     /// returns.
     terminal: Mutex<Option<Error>>,
+    /// Set by `Lease::drop`. `abort` stops the holder task only when its
+    /// current poll returns, and one poll can run on past several ready
+    /// awaits (a heartbeat timer already due, say), so the holder checks
+    /// this before it starts a heartbeat.
+    dropped: AtomicBool,
 }
 
 impl Shared {
@@ -923,6 +929,7 @@ impl Lease {
             fence,
             observer: driver.observer.clone(),
             terminal: Mutex::new(None),
+            dropped: AtomicBool::new(false),
         });
         shared.set(s);
         let (release_tx, release_rx) = mpsc::channel(1);
@@ -1059,6 +1066,7 @@ impl std::fmt::Debug for Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        self.shared.dropped.store(true, Ordering::SeqCst);
         self.task.abort();
     }
 }
@@ -1125,6 +1133,11 @@ async fn holder_task<S: Store>(
                 None => return, // the Lease is gone
             },
         };
+        // The Lease is gone but this poll is still running (see
+        // `Shared::dropped`): start no new heartbeat.
+        if matches!(ev, Event::Renew) && shared.dropped.load(Ordering::SeqCst) {
+            return;
+        }
         // Step the core until it stops asking for I/O. A release request
         // that arrives while a heartbeat is out is handed to the core between
         // steps; the core then decides when to give up.
