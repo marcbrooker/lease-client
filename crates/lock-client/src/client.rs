@@ -260,6 +260,8 @@ enum Source {
     Raw(RawInstant),
     /// tokio's clock, which follows tokio's paused time in tests and in the
     /// turmoil simulation. On Linux it is `CLOCK_MONOTONIC`, which NTP slews.
+    /// Only `with_tokio_clock` (a test hook) and unit tests choose it.
+    #[cfg_attr(not(distributed_lock_test_hooks), allow(dead_code))]
     Tokio(Instant),
 }
 
@@ -712,6 +714,10 @@ impl<S: Store> LockClient<S> {
     /// `CLOCK_MONOTONIC_RAW`, which NTP does not adjust. Under paused time
     /// the raw clock does not move, so a client without this waits in real
     /// time, spinning through tokio's auto-advanced sleeps.
+    ///
+    /// Only built with the `distributed_lock_test_hooks` cfg, which
+    /// production builds must not enable.
+    #[cfg(distributed_lock_test_hooks)]
     pub fn with_tokio_clock(mut self) -> Self {
         self.driver.clock.source = Source::Tokio(Instant::now());
         self

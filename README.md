@@ -73,7 +73,7 @@ the role only `SELECT`, `INSERT` and `UPDATE` on the lock table.
 
 **Tests.** `MemStore` is an in-memory store for tests in one process. It
 gives no exclusion between processes. Under tokio's paused time, build
-clients with `.with_tokio_clock()` (see "The clock" below).
+clients with `.with_tokio_clock()`, a test hook (see "The clock" below).
 
 ### How it works
 
@@ -262,7 +262,9 @@ and only a fenced write still protects the data.
 For tests under tokio's paused time (`start_paused`, `time::advance`) or a
 turmoil simulation, call `LockClient::with_tokio_clock()`, since there only
 tokio's clock moves. Without it, a client in paused time waits in real
-time.
+time. It is a test hook, built only with `cfg(distributed_lock_test_hooks)`
+(below), so a production build cannot pick the NTP-slewed clock by mistake:
+build your tests with `RUSTFLAGS="--cfg distributed_lock_test_hooks"`.
 
 ### Errors
 
@@ -380,7 +382,7 @@ LOCK_CLIENT_DSQL_ENDPOINT=<id>.dsql.<region>.on.aws LOCK_CLIENT_DSQL_IAM_ARN=<ia
 ```
 
 The DSQL race tests pause a fenced transaction mid-flight, and the
-simulation needs seeded nonces, observers and a skewed clock. These test
+simulation needs seeded nonces, observers, tokio's clock and a skewed clock. These test
 hooks are behind `cfg(distributed_lock_test_hooks)`, not a Cargo feature, so
 no crate in a dependency graph can turn them on. The repository's
 `.cargo/config.toml` sets the cfg for its own builds; a build of the
