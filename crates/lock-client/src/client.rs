@@ -1029,13 +1029,25 @@ impl Lease {
     /// may still name this client; the lock then expires on its own after one
     /// lease. Either way, nothing may act on the lock after `release`
     /// returns.
-    pub async fn release(self) -> Result<(), Error> {
+    pub async fn release(mut self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         // await-audit: task: the receiver is the holder task, spawned and always polled; it drops the receiver when it ends, which makes this return Err.
-        // await-audit: (`rx.await` below waits for that same task's reply and ends if it drops the sender.)
         if self.release_tx.send(tx).await.is_ok() {
-            // await-audit: task: the holder task answers within its own timeouts (rpc_timeout per request, lease end overall) or drops the sender.
-            if let Ok(result) = rx.await {
+            // A send can succeed after the holder task has ended: tokio's
+            // `send` takes a permit, and the push that follows succeeds
+            // even if the receiver closed and drained the channel in
+            // between. The request then sits in the channel, its reply
+            // sender is never dropped, and `rx` would wait for ever (issue
+            // #5). So wait for the reply or for the task to end, whichever
+            // comes first; a reply the task sent before ending wins.
+            let reply = tokio::select! {
+                biased;
+                // await-audit: task: the holder task answers within its own timeouts (rpc_timeout per request, lease end overall) or drops the sender.
+                r = rx => r.ok(),
+                // await-audit: task: the holder task's handle; it ends when the task does, which the branch above bounds.
+                _ = &mut self.task => None,
+            };
+            if let Some(result) = reply {
                 return result;
             }
         }

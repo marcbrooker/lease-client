@@ -1053,7 +1053,11 @@ produces a counterexample:
   Its virtual clock moves only when a task sleeps, so the tests check
   orderings, not timing bounds. The rule that a dropped `Lease` lands at
   most one more write assumes every store call waits at least once before
-  it takes effect, as a network call does. Sessions that end as `Lost`
+  it takes effect, as a network call does. Under Shuttle the channels are
+  `futures`' rather than tokio's, and they differ: a tokio `send` can
+  succeed after the receiver has closed, which left `release` waiting for
+  ever (issue #5), and the Shuttle tests cannot see that; the
+  multi-thread test `release_hang.rs` does. Sessions that end as `Lost`
   are rare in these schedules (about 15 in 40,000), so that path is covered
   mostly by the single-threaded tests.
 - **The model's environment is smaller than a real network.** It keeps one
