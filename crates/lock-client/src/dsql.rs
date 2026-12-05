@@ -37,6 +37,10 @@ use crate::store::{settle_cas, CasOutcome, FencedOutcome, Store, StoreError, Sto
 use crate::FenceGuard;
 use lock_core::WriteAnswer;
 
+/// The limit on one connect, from the TCP connect to the end of
+/// authentication.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A lock store on one DSQL table, connected as a custom database role.
 pub struct DsqlStore {
     endpoint: String,
@@ -141,7 +145,9 @@ async fn connect(
         .dbname("postgres")
         .password(token.as_str())
         .ssl_mode(tokio_postgres::config::SslMode::Require)
-        .connect_timeout(Duration::from_secs(10))
+        // Bounds the TCP connect only; `CONNECT_TIMEOUT` below bounds the
+        // whole connect.
+        .connect_timeout(CONNECT_TIMEOUT)
         // A peer that vanished is noticed in about 10 s, not after minutes
         // of TCP retransmission. (A request the caller times out discards
         // the connection at once; see `with_conn`.)
@@ -159,10 +165,23 @@ async fn connect(
     .with_root_certificates(roots)
     .with_no_client_auth();
     let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
-    let (client, conn) = cfg.connect(tls).await.map_err(|e| match e.code() {
-        Some(code) => startup_failure(code, describe(&e)),
-        None => StoreError::Transient(e.to_string()),
-    })?;
+    // tokio-postgres's `connect_timeout` covers only the TCP connect, not
+    // the SSLRequest reply, TLS, startup or authentication. A peer that
+    // accepts the connection and then stays silent (and answers keepalives)
+    // would hold the slot in `Connecting` forever, blocking every request
+    // on the store (issue #3). A timeout here is `Transient`, so the slot
+    // empties and the reconnect hold-off applies.
+    let (client, conn) = match tokio::time::timeout(CONNECT_TIMEOUT, cfg.connect(tls)).await {
+        Ok(r) => r.map_err(|e| match e.code() {
+            Some(code) => startup_failure(code, describe(&e)),
+            None => StoreError::Transient(e.to_string()),
+        })?,
+        Err(_) => {
+            return Err(StoreError::Transient(format!(
+                "connect did not finish within {CONNECT_TIMEOUT:?}"
+            )))
+        }
+    };
     tokio::spawn(conn);
     Ok(client)
 }
@@ -365,6 +384,8 @@ impl DsqlStore {
     /// [`FencedOutcome::Retry`] with nothing applied. The default is 5 s.
     /// Without a bound, a `fenced` call in the same task as an unpolled
     /// request that holds the connection would wait forever (futurelock).
+    /// A reconnect, if one is needed once the connection is free, adds up to
+    /// the 10 s connect limit; it ends in `Retry` too.
     pub fn with_fenced_wait(mut self, wait: Duration) -> Self {
         self.fenced_wait = wait;
         self
