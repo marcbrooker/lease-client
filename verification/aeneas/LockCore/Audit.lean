@@ -26,3 +26,5 @@ import LockCore.Takeover
 #print axioms LockCore.own_write_spec
 #print axioms LockCore.settle_spec
 #print axioms LockCore.settle_sound
+#print axioms LockCore.cas_outcome_spec
+#print axioms LockCore.cas_outcome_sound

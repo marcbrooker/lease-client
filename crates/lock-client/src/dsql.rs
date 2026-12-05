@@ -33,8 +33,9 @@ use tokio_postgres::Client;
 
 use crate::codec::{self, Raw};
 use crate::conn_slot::{Conn, ConnSlot};
-use crate::store::{CasOutcome, FencedOutcome, Store, StoreError, StoredRecord};
+use crate::store::{settle_cas, CasOutcome, FencedOutcome, Store, StoreError, StoredRecord};
 use crate::FenceGuard;
+use lock_core::WriteAnswer;
 
 /// A lock store on one DSQL table, connected as a custom database role.
 pub struct DsqlStore {
@@ -97,12 +98,14 @@ fn describe(e: &tokio_postgres::Error) -> String {
 /// matches `expect`; reporting that as `Conflict` would end a live session.
 /// It is reported as `Unknown` instead, which is always safe: the core reads
 /// the record and keeps the lease.
+#[cfg(test)]
 fn not_applied(expect: Option<u64>, cur: Option<StoredRecord>, why: String) -> CasOutcome {
-    if lock_core::condition_holds(expect, cur.as_ref().map(|c| c.record)) {
-        CasOutcome::Unknown(format!("not applied, though the condition holds: {why}"))
-    } else {
-        CasOutcome::Conflict(cur)
-    }
+    settle_cas(
+        expect,
+        WriteAnswer::NotApplied { certain: true },
+        Some(Ok(cur)),
+        &why,
+    )
 }
 
 /// An IAM role or user ARN, safe to place in a SQL string literal.
@@ -607,29 +610,31 @@ impl Store for DsqlStore {
                 // autocommit statement can come after the commit (40003
                 // completion unknown, an internal error), so only the
                 // re-read can tell, and without it the outcome is Unknown.
-                let (why, certain) = match applied {
-                    Ok(1) => return CasOutcome::Ok,
-                    Ok(_) => ("the condition failed".to_string(), true),
+                let (write, why) = match applied {
+                    Ok(1) => (WriteAnswer::Applied, String::new()),
+                    Ok(_) => (
+                        WriteAnswer::NotApplied { certain: true },
+                        "the condition failed".to_string(),
+                    ),
                     Err(e) => match classify(&e) {
-                        Failure::NotApplied(m) => {
-                            (m, e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE))
-                        }
-                        Failure::Unknown(m) => return CasOutcome::Unknown(m),
-                        Failure::Fatal(m) => return CasOutcome::Fatal(m),
+                        Failure::NotApplied(m) => (
+                            WriteAnswer::NotApplied {
+                                certain: e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE),
+                            },
+                            m,
+                        ),
+                        Failure::Unknown(m) => (WriteAnswer::Unknown, m),
+                        Failure::Fatal(m) => (WriteAnswer::Fatal, m),
                     },
                 };
-                match Self::read_on(c, &table, key).await {
-                    // Our own write, if it landed, fails the condition, and
-                    // the Conflict carries it (spec 1.4).
-                    Ok(cur) => not_applied(expect, cur, why),
-                    // Without the current record the core must resolve it
-                    // as Unknown.
-                    Err(StoreError::Transient(m)) => CasOutcome::Unknown(m),
-                    Err(StoreError::Fatal(m)) if certain => CasOutcome::Fatal(m),
-                    Err(StoreError::Fatal(m)) => CasOutcome::Unknown(format!(
-                        "{why}; and the record could not be read back: {m}"
-                    )),
-                }
+                // Read the record back only after a write that did not
+                // apply. Our own write, if it landed anyway, fails the
+                // condition, and the Conflict carries it (spec 1.4).
+                let read = match write {
+                    WriteAnswer::NotApplied { .. } => Some(Self::read_on(c, &table, key).await),
+                    _ => None,
+                };
+                settle_cas(expect, write, read, &why)
             })
             .await;
         match res {

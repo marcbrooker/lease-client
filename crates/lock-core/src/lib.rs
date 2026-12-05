@@ -938,6 +938,79 @@ pub fn settle(attempts: u32, last: Attempt) -> Attempt {
     }
 }
 
+/// What a store's conditional write answered, as its adapter classifies it.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+pub enum WriteAnswer {
+    /// The write was applied.
+    Applied,
+    /// The store said the write did not apply: its condition failed, or an
+    /// error. `certain` is false when the error can come after the write
+    /// took effect (a DSQL error on an autocommit statement other than an
+    /// OCC abort).
+    NotApplied { certain: bool },
+    /// No answer, or one that says nothing about the write.
+    Unknown,
+    /// The write certainly did not apply, and retrying will not help.
+    Fatal,
+}
+
+/// What reading the record back gave, after a write that did not apply.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+pub enum ReadBack {
+    /// The record (`None`: absent).
+    Record(Option<Record>),
+    /// The read failed; a retry may succeed.
+    Transient,
+    /// The read failed; a retry will not help.
+    Fatal,
+}
+
+/// What a `cas` reports (spec 1.3, 1.4). A `Conflict` carries the record
+/// the adapter passed in `ReadBack::Record`.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+pub enum CasVerdict {
+    Ok,
+    Conflict,
+    Unknown,
+    Fatal,
+}
+
+/// The outcome of a conditional write that expected version `expect`, from
+/// what the write answered and, if it did not apply, what reading the
+/// record back gave (`read` is not consulted otherwise). `Conflict` only if
+/// the condition fails against the record read; `Fatal` only if the write
+/// certainly did not apply; `Ok` only if it applied. Proved in Lean
+/// (`cas_outcome_spec`, `cas_outcome_sound`).
+pub fn cas_outcome(expect: Option<u64>, write: WriteAnswer, read: ReadBack) -> CasVerdict {
+    match write {
+        WriteAnswer::Applied => CasVerdict::Ok,
+        WriteAnswer::Unknown => CasVerdict::Unknown,
+        WriteAnswer::Fatal => CasVerdict::Fatal,
+        WriteAnswer::NotApplied { certain } => match read {
+            ReadBack::Record(cur) => {
+                if condition_holds(expect, cur) {
+                    // The store says it did not apply, yet the condition
+                    // holds: the answer cannot be trusted.
+                    CasVerdict::Unknown
+                } else {
+                    CasVerdict::Conflict
+                }
+            }
+            ReadBack::Transient => CasVerdict::Unknown,
+            ReadBack::Fatal => {
+                if certain {
+                    CasVerdict::Fatal
+                } else {
+                    CasVerdict::Unknown
+                }
+            }
+        },
+    }
+}
+
 /// True while the holder may act on its lease (spec 3.2).
 pub fn is_valid(cfg: Config, s: State, now: Millis) -> bool {
     match lease_start(s) {

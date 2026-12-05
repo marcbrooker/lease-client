@@ -36,8 +36,9 @@ use aws_sdk_dynamodb::types::{
 use aws_sdk_dynamodb::Client;
 
 use crate::codec::{self, Raw};
-use crate::store::{CasOutcome, FencedOutcome, Store, StoreError, StoredRecord};
+use crate::store::{settle_cas, CasOutcome, FencedOutcome, Store, StoreError, StoredRecord};
 use crate::FenceGuard;
+use lock_core::WriteAnswer;
 
 /// Counts the attempts the SDK makes for one request, retries included.
 #[derive(Debug, Clone, Default)]
@@ -105,14 +106,14 @@ fn to_raw(v: &AttributeValue) -> Raw {
 /// returned record that still satisfies the condition contradicts the
 /// rejection; it is reported as `Unknown`, which is always safe, rather than
 /// trusted. The test is `lock_core::condition_holds`, proved in Lean.
+#[cfg(test)]
 fn condition_failed(expect: Option<u64>, cur: Option<StoredRecord>) -> CasOutcome {
-    if lock_core::condition_holds(expect, cur.as_ref().map(|c| c.record)) {
-        CasOutcome::Unknown(
-            "DynamoDB reported a failed condition, but the record it returned satisfies it".into(),
-        )
-    } else {
-        CasOutcome::Conflict(cur)
-    }
+    settle_cas(
+        expect,
+        WriteAnswer::NotApplied { certain: true },
+        Some(Ok(cur)),
+        "DynamoDB reported a failed condition",
+    )
 }
 
 fn from_raw(r: Raw) -> AttributeValue {
@@ -329,50 +330,50 @@ impl Store for DynamoStore {
                 .expression_attribute_values(":v", AttributeValue::N(ver.to_string())),
         };
         let attempts = Attempts::default();
-        let out = Self::cas_outcome(
-            expect,
-            req.customize().interceptor(attempts.clone()).send().await,
-        );
-        match out {
-            CasOutcome::Fatal(m) if !attempts.not_applied_holds() => CasOutcome::Unknown(format!(
-                "{m} (after {} attempts: an earlier one may have been applied)",
-                attempts.count()
-            )),
-            out => out,
-        }
-    }
-}
-
-impl DynamoStore {
-    fn cas_outcome(
-        expect: Option<u64>,
-        r: Result<
-            aws_sdk_dynamodb::operation::put_item::PutItemOutput,
-            SdkError<PutItemError, aws_sdk_dynamodb::config::http::HttpResponse>,
-        >,
-    ) -> CasOutcome {
-        match r {
-            Ok(_) => CasOutcome::Ok,
+        let r = req.customize().interceptor(attempts.clone()).send().await;
+        // A "not applied" from the last attempt holds for the call only if
+        // the SDK sent it once (`lock_core::settle`).
+        let certain = attempts.not_applied_holds();
+        let retried = |m: String| {
+            if certain {
+                m
+            } else {
+                format!(
+                    "{m} (after {} attempts: an earlier one may have been applied)",
+                    attempts.count()
+                )
+            }
+        };
+        let (write, read, why) = match r {
+            Ok(_) => (WriteAnswer::Applied, None, String::new()),
             Err(SdkError::ServiceError(se)) => match se.err() {
-                PutItemError::ConditionalCheckFailedException(c) => match c.item() {
-                    None => condition_failed(expect, None),
-                    Some(item) => match Self::decode(item) {
-                        Ok(r) => condition_failed(expect, Some(r)),
-                        Err(StoreError::Fatal(e)) | Err(StoreError::Transient(e)) => {
-                            CasOutcome::Fatal(e)
-                        }
-                    },
-                },
+                // The condition failed, and the record it failed against
+                // came back with the answer (`ALL_OLD`).
+                PutItemError::ConditionalCheckFailedException(c) => {
+                    let cur = match c.item() {
+                        None => Ok(None),
+                        Some(item) => Self::decode(item).map(Some),
+                    };
+                    (
+                        WriteAnswer::NotApplied { certain },
+                        Some(cur),
+                        "DynamoDB reported a failed condition".to_string(),
+                    )
+                }
                 e => match e.code() {
-                    Some(c) if FATAL_CODES.contains(&c) => CasOutcome::Fatal(format!("{e}")),
-                    // Throttling and server errors: the SDK may already have
-                    // retried, so the write may have landed.
-                    _ => CasOutcome::Unknown(format!("{e}")),
+                    Some(c) if FATAL_CODES.contains(&c) && certain => {
+                        (WriteAnswer::Fatal, None, format!("{e}"))
+                    }
+                    // Throttling and server errors, or a fatal error after
+                    // a retry: the write may have landed.
+                    _ => (WriteAnswer::Unknown, None, retried(format!("{e}"))),
                 },
             },
-            Err(SdkError::ConstructionFailure(e)) => CasOutcome::Fatal(format!("{e:?}")),
-            Err(e) => CasOutcome::Unknown(format!("{e}")),
-        }
+            // Never sent.
+            Err(SdkError::ConstructionFailure(e)) => (WriteAnswer::Fatal, None, format!("{e:?}")),
+            Err(e) => (WriteAnswer::Unknown, None, format!("{e}")),
+        };
+        settle_cas(expect, write, read, &why)
     }
 }
 

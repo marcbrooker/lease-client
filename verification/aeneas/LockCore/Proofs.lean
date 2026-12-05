@@ -643,6 +643,53 @@ theorem settle_spec (n : Std.U32) (last : Attempt) :
   cases last <;> simp
   split <;> simp_all
 
+/-- `cas_outcome` reports `Ok` exactly for an applied write; `Conflict`
+only for a write that did not apply, with a record read back that fails the
+condition; and `Fatal` only for a write that certainly did not apply. -/
+theorem cas_outcome_spec (expect : Option Std.U64) (write : WriteAnswer) (back : ReadBack) :
+    cas_outcome expect write back ⦃ r =>
+      (r = .Ok ↔ write = .Applied) ∧
+      (r = .Conflict → (∃ c, write = .NotApplied c) ∧
+        ∃ cur, back = .Record cur ∧ expect ≠ cur.map (·.version)) ∧
+      (r = .Fatal → write = .Fatal ∨ (write = .NotApplied true ∧ back = .Fatal)) ⦄ := by
+  unfold cas_outcome condition_holds
+  cases write with
+  | Applied => simp
+  | Unknown => simp
+  | Fatal => simp
+  | NotApplied c =>
+    cases back with
+    | Record cur =>
+      cases expect <;> cases cur <;> simp
+      split <;> simp_all
+    | Transient => simp
+    | Fatal => cases c <;> simp
+
+/-- What a write's answer promises about whether it took effect: "applied"
+that it did, a certain "not applied" or `Fatal` that it did not. An
+uncertain "not applied" and `Unknown` promise nothing. -/
+def WriteAnswer.honest (w : WriteAnswer) (took : Bool) : Prop :=
+  match w with
+  | .Applied => took = true
+  | .NotApplied true => took = false
+  | .Fatal => took = false
+  | _ => True
+
+/-- **`cas_outcome` keeps the `cas` promises of spec 1.4,** given an
+honest answer from the write, whatever the record read back says: `Ok`
+means the write took effect, `Fatal` that it did not, and `Conflict` comes
+with a record that fails the condition. -/
+theorem cas_outcome_sound (expect : Option Std.U64) (write : WriteAnswer) (back : ReadBack)
+    (took : Bool) (hw : write.honest took) :
+    cas_outcome expect write back ⦃ r =>
+      (r = .Ok → took = true) ∧ (r = .Fatal → took = false) ∧
+      (r = .Conflict → ∃ cur, back = .Record cur ∧ expect ≠ cur.map (·.version)) ⦄ := by
+  apply WP.spec_mono (cas_outcome_spec expect write back)
+  rintro r ⟨hok, hc, hf⟩
+  refine ⟨fun h => ?_, fun h => ?_, fun h => (hc h).2⟩
+  · have := hok.mp h; subst this; exact hw
+  · rcases hf h with h' | ⟨h', _⟩ <;> subst h' <;> exact hw
+
 /-- One attempt of a store call: what the store answered, and whether the
 write took effect in that attempt. -/
 structure Try where

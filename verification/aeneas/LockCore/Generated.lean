@@ -455,7 +455,7 @@ def abandon (release : Bool) : Result (State × Command) := do
   else ok (State.Idle, Command.Expired)
 
 /-- [lock_core::lease_start]:
-    Source: 'crates/lock-core/src/lib.rs', lines 950:0-957:1
+    Source: 'crates/lock-core/src/lib.rs', lines 1023:0-1030:1
     Visibility: public -/
 def lease_start (s : State) : Result (Option Std.U64) := do
   match s with
@@ -470,7 +470,7 @@ def lease_start (s : State) : Result (Option Std.U64) := do
   | State.Releasing => ok none
 
 /-- [lock_core::is_valid]:
-    Source: 'crates/lock-core/src/lib.rs', lines 942:0-947:1
+    Source: 'crates/lock-core/src/lib.rs', lines 1015:0-1020:1
     Visibility: public -/
 def is_valid (cfg : Config) (s : State) (now : Std.U64) : Result Bool := do
   let o ← lease_start s
@@ -882,8 +882,124 @@ def settle (attempts : Std.U32) (last : Attempt) : Result Attempt := do
     else ok Attempt.Unknown
   | Attempt.Unknown => ok Attempt.Unknown
 
+/-- [lock_core::WriteAnswer]
+    Source: 'crates/lock-core/src/lib.rs', lines 944:0-956:1
+    Visibility: public -/
+@[discriminant isize]
+inductive WriteAnswer where
+| Applied : WriteAnswer
+| NotApplied : Bool → WriteAnswer
+| Unknown : WriteAnswer
+| Fatal : WriteAnswer
+
+/-- [lock_core::{impl core::clone::Clone for lock_core::WriteAnswer}::clone]:
+    Source: 'crates/lock-core/src/lib.rs', lines 942:9-942:14
+    Visibility: public -/
+def WriteAnswer.Insts.CoreCloneClone.clone
+  (self : WriteAnswer) : Result WriteAnswer := do
+  ok self
+
+/-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::WriteAnswer}]
+    Source: 'crates/lock-core/src/lib.rs', lines 942:9-942:14 -/
+@[reducible]
+def WriteAnswer.Insts.CoreCloneClone : core.clone.Clone WriteAnswer := {
+  clone := WriteAnswer.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::WriteAnswer}]
+    Source: 'crates/lock-core/src/lib.rs', lines 942:16-942:20 -/
+@[reducible]
+def WriteAnswer.Insts.CoreMarkerCopy : core.marker.Copy WriteAnswer := {
+  cloneInst := WriteAnswer.Insts.CoreCloneClone
+}
+
+/-- [lock_core::ReadBack]
+    Source: 'crates/lock-core/src/lib.rs', lines 961:0-968:1
+    Visibility: public -/
+@[discriminant isize]
+inductive ReadBack where
+| Record : Option Record → ReadBack
+| Transient : ReadBack
+| Fatal : ReadBack
+
+/-- [lock_core::{impl core::clone::Clone for lock_core::ReadBack}::clone]:
+    Source: 'crates/lock-core/src/lib.rs', lines 959:9-959:14
+    Visibility: public -/
+def ReadBack.Insts.CoreCloneClone.clone
+  (self : ReadBack) : Result ReadBack := do
+  ok self
+
+/-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::ReadBack}]
+    Source: 'crates/lock-core/src/lib.rs', lines 959:9-959:14 -/
+@[reducible]
+def ReadBack.Insts.CoreCloneClone : core.clone.Clone ReadBack := {
+  clone := ReadBack.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::ReadBack}]
+    Source: 'crates/lock-core/src/lib.rs', lines 959:16-959:20 -/
+@[reducible]
+def ReadBack.Insts.CoreMarkerCopy : core.marker.Copy ReadBack := {
+  cloneInst := ReadBack.Insts.CoreCloneClone
+}
+
+/-- [lock_core::CasVerdict]
+    Source: 'crates/lock-core/src/lib.rs', lines 974:0-979:1
+    Visibility: public -/
+@[discriminant isize]
+inductive CasVerdict where
+| Ok : CasVerdict
+| Conflict : CasVerdict
+| Unknown : CasVerdict
+| Fatal : CasVerdict
+
+/-- [lock_core::{impl core::clone::Clone for lock_core::CasVerdict}::clone]:
+    Source: 'crates/lock-core/src/lib.rs', lines 972:9-972:14
+    Visibility: public -/
+def CasVerdict.Insts.CoreCloneClone.clone
+  (self : CasVerdict) : Result CasVerdict := do
+  ok self
+
+/-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::CasVerdict}]
+    Source: 'crates/lock-core/src/lib.rs', lines 972:9-972:14 -/
+@[reducible]
+def CasVerdict.Insts.CoreCloneClone : core.clone.Clone CasVerdict := {
+  clone := CasVerdict.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::CasVerdict}]
+    Source: 'crates/lock-core/src/lib.rs', lines 972:16-972:20 -/
+@[reducible]
+def CasVerdict.Insts.CoreMarkerCopy : core.marker.Copy CasVerdict := {
+  cloneInst := CasVerdict.Insts.CoreCloneClone
+}
+
+/-- [lock_core::cas_outcome]:
+    Source: 'crates/lock-core/src/lib.rs', lines 987:0-1012:1
+    Visibility: public -/
+def cas_outcome
+  (expect : Option Std.U64) (write : WriteAnswer) (read1 : ReadBack) :
+  Result CasVerdict
+  := do
+  match write with
+  | WriteAnswer.Applied => ok CasVerdict.Ok
+  | WriteAnswer.NotApplied certain =>
+    match read1 with
+    | ReadBack.Record cur =>
+      let b ← condition_holds expect cur
+      if b
+      then ok CasVerdict.Unknown
+      else ok CasVerdict.Conflict
+    | ReadBack.Transient => ok CasVerdict.Unknown
+    | ReadBack.Fatal =>
+      if certain
+      then ok CasVerdict.Fatal
+      else ok CasVerdict.Unknown
+  | WriteAnswer.Unknown => ok CasVerdict.Unknown
+  | WriteAnswer.Fatal => ok CasVerdict.Fatal
+
 /-- [lock_core::fence]:
-    Source: 'crates/lock-core/src/lib.rs', lines 963:0-970:1
+    Source: 'crates/lock-core/src/lib.rs', lines 1036:0-1043:1
     Visibility: public -/
 def fence (s : State) : Result (Option Std.U64) := do
   match s with

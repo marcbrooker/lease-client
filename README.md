@@ -588,6 +588,16 @@ Separately:
   attempts, and mapping each SDK error to an answer, are tested
   (`every_cas_outcome_keeps_its_promise`,
   `every_fenced_outcome_keeps_its_promise`).
+- **Both adapters' `cas` outcomes** (`cas_outcome_spec`,
+  `cas_outcome_sound`). `lock_core::cas_outcome` turns what the write
+  answered (applied; not applied, certainly or not; unknown; fatal) and,
+  after a write that did not apply, what reading the record back gave,
+  into the `cas` outcome. DynamoDB and DSQL both use it. `Ok` only for an
+  applied write, `Conflict` only with a record that fails the condition,
+  and `Fatal` only for a write that certainly did not apply, whatever the
+  read-back says (spec 1.4). What is left to each adapter is classifying
+  its errors (which SQLSTATE or DynamoDB error means "certainly not
+  applied"), which the answer-sequence tests cover.
 - **The hold window** (`hold_window_spec`). `lock_core::hold_window`, which
   `Config::hold` uses, never overflows and returns exactly the largest whole
   number of milliseconds `H` with `(H + 1)/(1 - ρ) + δ <= (L - 1)/(1 + ρ)`:
@@ -660,6 +670,8 @@ to fail:
 | `heartbeat-fits-no-rate` | drop the clock rate error from the heartbeat rule | `heartbeat_fits_spec` |
 | `condition-never-holds` | report every write that did not apply as `Conflict` | `condition_holds_spec` |
 | `settle-ignores-retries` | report "not applied" after a retry (issue #2) | `settle_spec` |
+| `cas-fatal-if-uncertain` | report `Fatal` for a write that may have landed when its read-back fails | `cas_outcome_spec` |
+| `cas-conflict-if-condition-holds` | report `Conflict` when the record read back satisfies the condition | `cas_outcome_spec` |
 | `heartbeat-wrong-fence` | send a heartbeat with another session's fence (Veil model) | `owner_only`, model check 1 |
 
 **Fencing at every size, along every run** (`verification/refinement`,

@@ -131,6 +131,44 @@ impl Store for MemStore {
     }
 }
 
+/// A `cas` outcome from what the write answered and, if it did not apply,
+/// what reading the record back gave (`read`, `None` when the write did
+/// apply or answered nothing definite). The decision is
+/// `lock_core::cas_outcome`, proved in Lean (spec 1.4); this only carries
+/// the record and the messages. `why` says why the write did not apply.
+#[cfg_attr(not(any(feature = "dsql", feature = "dynamodb")), allow(dead_code))]
+pub(crate) fn settle_cas(
+    expect: Option<u64>,
+    write: lock_core::WriteAnswer,
+    read: Option<Result<Option<StoredRecord>, StoreError>>,
+    why: &str,
+) -> CasOutcome {
+    use lock_core::{CasVerdict, ReadBack};
+    let back = match &read {
+        Some(Ok(cur)) => ReadBack::Record(cur.map(|c| c.record)),
+        Some(Err(StoreError::Fatal(_))) => ReadBack::Fatal,
+        Some(Err(StoreError::Transient(_))) | None => ReadBack::Transient,
+    };
+    let read_err = match &read {
+        Some(Err(StoreError::Fatal(m) | StoreError::Transient(m))) => {
+            format!("; and the record could not be read back: {m}")
+        }
+        _ => String::new(),
+    };
+    match (lock_core::cas_outcome(expect, write, back), read) {
+        (CasVerdict::Ok, _) => CasOutcome::Ok,
+        (CasVerdict::Conflict, Some(Ok(cur))) => CasOutcome::Conflict(cur),
+        (CasVerdict::Fatal, _) => CasOutcome::Fatal(format!("{why}{read_err}")),
+        (CasVerdict::Unknown, Some(Ok(_))) => {
+            CasOutcome::Unknown(format!("not applied, though the condition holds: {why}"))
+        }
+        // `cas_outcome` gives `Conflict` only with a record read back.
+        (CasVerdict::Unknown | CasVerdict::Conflict, _) => {
+            CasOutcome::Unknown(format!("{why}{read_err}"))
+        }
+    }
+}
+
 impl<S: Store> Store for std::sync::Arc<S> {
     fn read(
         &self,

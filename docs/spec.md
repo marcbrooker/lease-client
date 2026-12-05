@@ -145,6 +145,13 @@ effect). On DSQL, a server error on an autocommit `cas` statement other than an
 OCC abort (`40001`) can come after the commit, so `cas` reads the record
 back; if that read fails, the outcome is `Unknown`, not the read's error.
 
+Both adapters decide a `cas` outcome with `lock_core::cas_outcome`, from
+what the write answered and what reading the record back gave, proved in
+Lean (`cas_outcome_spec`, `cas_outcome_sound`): `Ok` only for an applied
+write, `Conflict` only with a record that fails the condition, `Fatal` only
+for a write that certainly did not apply. Each adapter still classifies its
+own errors into those answers; the tests below check that part.
+
 The tests check this contract for every combination of answers the
 adapters can get, against a fake store that knows the truth:
 `every_cas_outcome_keeps_its_promise` and

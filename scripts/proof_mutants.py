@@ -186,6 +186,22 @@ MUTANTS = [
         ["settle_spec"],
     ),
     Mutant(
+        "cas-fatal-if-uncertain",
+        "a cas whose write may have landed reports Fatal when the read-back fails",
+        "aeneas", CORE,
+        "                if certain {",
+        "                if certain || !certain {",
+        ["cas_outcome_spec"],
+    ),
+    Mutant(
+        "cas-conflict-if-condition-holds",
+        "a cas reports Conflict though the record read back satisfies the condition",
+        "aeneas", CORE,
+        "                if condition_holds(expect, cur) {",
+        "                if !condition_holds(expect, cur) {",
+        ["cas_outcome_spec"],
+    ),
+    Mutant(
         "heartbeat-wrong-fence",
         "a heartbeat carries a fence other than its session's (P4)",
         "veil", MODEL,
