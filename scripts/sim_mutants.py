@@ -63,8 +63,8 @@ MUTANTS = [
         "hold+20",
         "a hold window 20 ms too large: two leases overlap",
         "crates/lock-client/src/client.rs",
-        "            hold: hold.as_millis() as u64,",
-        "            hold: hold.as_millis() as u64 + 20,",
+        "        )\n        .ok_or_else(|| {",
+        "        )\n        .map(|mut c| {\n            c.hold += 20;\n            c\n        })\n        .ok_or_else(|| {",
         "nominal",
         "P1 (validity intervals overlap)",
     ),
@@ -144,10 +144,10 @@ MUTANTS = [
         "read-timeout-as-absent",
         "the driver reports a failed read as an absent record (breaks E, not P1-P3)",
         "crates/lock-client/src/client.rs",
-        """                        self.backoff(deadline).await;
-                        Ok(Some(Event::ReadFailed))""",
-        """                        self.backoff(deadline).await;
-                        Ok(Some(Event::ReadDone(None)))""",
+        """                    self.backoff(deadline).await;
+                    Ok(Some(Event::ReadFailed))""",
+        """                    self.backoff(deadline).await;
+                    Ok(Some(Event::ReadDone(None)))""",
         "nominal",
         "diverged from the model",
         seeds=4,
