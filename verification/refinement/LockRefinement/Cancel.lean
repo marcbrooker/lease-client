@@ -39,9 +39,10 @@ itself is not translated to Lean:
 2. Dropping the driver's future sends nothing. A request already handed to
    the store may still land; one that was not never will. The model's
    zombie slot allows both.
-3. `acquire` returning `None` for a lease that expired before the caller
-   polled it (`Command::Acquired` past the hold window) drops a `Holding`
-   core: a cancel in this sense.
+3. `acquire` discarding a lease that expired before the caller polled it
+   (`Command::Acquired` past the hold window), to return `None` or to
+   acquire again while `wait` remains, drops a `Holding` core: a cancel in
+   this sense.
 -/
 import LockRefinement.Trusted
 

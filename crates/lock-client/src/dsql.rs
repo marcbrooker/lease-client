@@ -448,20 +448,6 @@ impl DsqlStore {
             .map_err(|e| StoreError::Fatal(e.to_string()))
     }
 
-    /// Applies `statements` in one transaction that first writes the lock row
-    /// conditional on it still naming `guard`'s session (spec 3.5, P3).
-    ///
-    /// Writing the lock row, not just reading it, is what makes this safe
-    /// under snapshot isolation (A6): a takeover that commits while this
-    /// transaction is open writes the same row, so DSQL aborts whichever
-    /// commits second. A transaction that only read the lock row could commit
-    /// a stale fence after a newer holder's write (Veil mutation 8).
-    ///
-    /// `statements` must not write to the lock table: only the lock client
-    /// may write lock records. This is not checked (the statements are SQL
-    /// text), but the role [`DsqlAdmin::grant_lock_table`] creates cannot
-    /// delete them.
-    ///
     /// How long [`DsqlStore::fenced`] waits for the store's one connection
     /// when another request holds it, before returning
     /// [`FencedOutcome::Retry`] with nothing applied. The default is 5 s.
@@ -487,6 +473,20 @@ impl DsqlStore {
         self
     }
 
+    /// Applies `statements` in one transaction that first writes the lock row
+    /// conditional on it still naming `guard`'s session (spec 3.5, P3).
+    ///
+    /// Writing the lock row, not just reading it, is what makes this safe
+    /// under snapshot isolation (A6): a takeover that commits while this
+    /// transaction is open writes the same row, so DSQL aborts whichever
+    /// commits second. A transaction that only read the lock row could commit
+    /// a stale fence after a newer holder's write (Veil mutation 8).
+    ///
+    /// `statements` must not write to the lock table: only the lock client
+    /// may write lock records. This is not checked (the statements are SQL
+    /// text), but the role [`DsqlAdmin::grant_lock_table`] creates cannot
+    /// delete them.
+    ///
     /// Keep fenced transactions short: well under `rpc_timeout`, and so well
     /// under the heartbeat period. The store has one connection, so this
     /// transaction holds up the holder's heartbeats and reads while it runs,

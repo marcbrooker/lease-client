@@ -113,7 +113,9 @@ or cancel. But if a write was in flight, the record may name this client
 with nobody renewing it, and the next acquirer (this client included) then
 waits out one lease. If the caller does not poll `acquire` for so long after
 the claim is written that the lease has already run out by this client's
-clock, `acquire` returns `Ok(None)`, never a lease that is dead on arrival. A client runs one session per key: a second `acquire`
+clock, `acquire` never returns that dead lease: it acquires again while
+`wait` remains, and returns `Ok(None)` once it has run out. A client runs
+one session per key: a second `acquire`
 for a key while one is in progress, or while a `Lease` for it is alive,
 fails with `Error::KeyInUse`.
 
@@ -180,7 +182,7 @@ The outcome is a `FencedOutcome`:
 |---|---|---|
 | `Applied` | the check passed and the writes were applied | done |
 | `Rejected` | the lock record no longer names this session; nothing was applied | stop: you have lost the lock |
-| `Retry(msg)` | nothing was applied, for a reason unrelated to the lock (a conflicting transaction, a condition of your own failing, throttling) | retry if that makes sense |
+| `Retry(msg)` | nothing was applied, for a reason other than a failed lock check (a conflicting transaction, a condition of your own failing, throttling; on DSQL also a takeover that commits while the transaction is open) | retry if that makes sense |
 | `Unknown(msg)` | the writes may or may not have been applied (a timeout, a lost response) | read the data before retrying; a retry is fenced too |
 | `Fatal(msg)` | a configuration or permission error; nothing was applied | fix it |
 
@@ -198,8 +200,9 @@ seen. This library does not do that part.
 
 ### Releasing
 
-`lease.release()` is best-effort. `Ok` means the session ended and the
-release write was sent. If that write was lost, or a late renewal landed
+`lease.release()` is best-effort. `Ok` means the session ended and a
+release write was attempted, unless the lock was already lost. If that
+write was lost, or a late renewal landed
 first, the record may still name this client, and the lock expires after
 one lease. `Err(Error::NotReleased(_))` means a renewal was still unresolved
 when the lease ran out, so nothing was written. Either way, stop acting on
@@ -271,7 +274,7 @@ build your tests with `RUSTFLAGS="--cfg distributed_lock_test_hooks"`.
 | `Error` | Meaning |
 |---|---|
 | `Config(msg)` | the configuration or an argument breaks a rule above |
-| `Store(msg)` | the store failed in a way retrying will not fix (missing table, access denied, a malformed record) |
+| `Store(msg)` | the store failed in a way retrying will not fix (missing table, access denied, a malformed record); from `client.read`, also a transient failure or a timeout |
 | `LeaseMismatch { record_ms, configured_ms }` | the record's lease is longer than this client's, so waiting this client's lease would be unsafe |
 | `KeyInUse(key)` | this client already has a session on the key |
 | `NotReleased(msg)` | `release` could not write the release in time; the lock expires on its own |
@@ -351,7 +354,7 @@ builds Rust runs `--quick` first:
 | `--quick` | fmt, clippy (default and all features), all tests, the await audit, the scripts' self-tests | any change | ~3 min |
 | `--driver` | the simulation and the model monitor (`LOCK_SIM_SEEDS`, default 200), Shuttle | `lock-client`'s driver, `lock-sim` | ~10 min |
 | `--core` | re-extract the core with Charon and Aeneas, then the Aeneas and refinement proofs | `lock-core` | ~10 min |
-| `--model` | the nine Veil model checks (13.5 GiB), the P1 and P5 invariant behind `p1_p5_invariant` (cvc5), then the proofs | `Protocol.lean` | ~35 min |
+| `--model` | the nine Veil model checks (13.5 GiB), the P1 and P5 invariant behind `p1_p5_invariant` (cvc5, 30 GiB), then the proofs | `Protocol.lean` | ~50 min |
 | `--proofs` | the Aeneas and refinement proofs | `verification/aeneas` or `refinement` | ~1 min warm |
 | `--relation` | the monitor's `R`, `E` and `CmdR` against `Relation.lean` | the monitor, `Relation.lean` | ~1 min |
 | `--mutants` | cancellation, simulation and proof mutants: each must be caught | after changing a test or a proof | ~45 min |
@@ -739,7 +742,7 @@ invariant alone, for editing it.
 ## What is proved with an SMT solver
 
 **Mutual exclusion (P1) and no spurious loss (P5) at every size** (`python3
-scripts/check-veil-invariants.py --p1`, about 25 minutes and 9 GiB). At
+scripts/check-veil-invariants.py --p1`, about 40 minutes and 30 GiB). At
 most one client holds a lease it judges valid, in every reachable state of
 the Veil model, for any number of clients and with no bound on time,
 versions or nonces. The P1 invariant adds 95 clauses to the 25 above, and
@@ -826,8 +829,8 @@ produces a counterexample:
 ## What is tested
 
 - **Cancellation and starvation** (`crates/lock-client/tests/cancellation.rs`).
-  Each public future is dropped, or left unpolled for three leases, at every
-  await it has. A test store yields before and after every operation, so a
+  `acquire` and `release` are dropped at every await they have, and
+  `acquire` is also left unpolled for three leases at each. A test store yields before and after every operation, so a
   drop can come before a request, with a write applied and its reply unseen,
   or at a timer. After a dropped `acquire` or `release`, a second client
   takes the lock within the P9 bound with a larger fence, and nothing keeps
@@ -903,14 +906,15 @@ produces a counterexample:
   channel or task handle in the client crate must say why it cannot wait
   forever: a timeout bounds it, it waits on a spawned task, or nothing else
   can hold it. The script fails on any wait without that note.
-- **`lock-core`.** 19 unit tests of acquisition, heartbeats, ambiguous
+- **`lock-core`.** 20 unit tests of acquisition, heartbeats, ambiguous
   outcomes and release, including release while a heartbeat is unresolved.
-- **`lock-client` driver.** 26 tests in `tests/driver.rs`. Six check the
+- **`lock-client` driver.** 27 tests in `tests/driver.rs`. Six check the
   configuration: hold-window rounding at nanosecond and microsecond
   boundaries, oversized durations, sub-millisecond RPC timeouts, and the
   rejection of zero periods and backoffs and of heartbeat spacing plus RPC
   timeout (allowing for the clock rate error) that does not fit in the
-  hold window, each 1 ms either side of the limit. The other 20 run on tokio's paused clock. They cover renew and
+  hold window, each 1 ms either side of the limit. The other 21 run on tokio's
+  paused clock. They cover renew and
   release, crash expiry after one lease, one session per key per client
   (`KeyInUse`, freed by release, drop or a cancelled `acquire`), the
   acquire deadline (P8) with
@@ -941,11 +945,11 @@ produces a counterexample:
   campaign must exercise 15 listed core transitions, the rare paths through
   `Unknown` writes, unresolved heartbeats and release. A crash-only scenario
   checks P9: after each of 1,299 holder crashes, another client acquires
-  within the bound. Over 5,488 acquisitions and 19,795 fenced writes the
+  within the bound. Over 5,490 acquisitions and 19,725 fenced writes the
   oracles see no P1, P2 or P3 violation. P1 is checked on every lease's
   validity interval (extended by the pause bound), not only on sampled
-  actions. The store applied 1,476 writes whose acknowledgement
-  the client never received, and 57 acquisitions completed by the client
+  actions. The store applied 1,471 writes whose acknowledgement
+  the client never received, and 53 acquisitions completed by the client
   recognising such a write by its writer nonce. Two scenarios break
   assumptions on purpose: pauses longer than a lease (A3), and a clock 90%
   fast (A1). Both produce P1 violations, and P2 and P3 still hold in both. A
@@ -979,7 +983,8 @@ produces a counterexample:
   write landed (the simulation passes over 200 seeds). 22 of the 600 runs
   stop early where a client's older timed-out write landed after a newer one
   also timed out, which the model's environment cannot produce (see "Gaps").
-- **DynamoDB error handling** (`tests/dynamodb_faults.rs`, 11 tests, run with
+- **DynamoDB error handling** (`tests/dynamodb_faults.rs`, 20 tests besides
+  the black holes below, run with
   `--features dynamodb`, no AWS account). The real `DynamoStore` and AWS SDK
   (signing, retries, error parsing) talk to a fake DynamoDB endpoint on
   127.0.0.1 that fails in scripted ways. A failed condition carries the
@@ -1004,7 +1009,8 @@ produces a counterexample:
   default; `Retry` if DSQL's `COMMIT` was not sent, else `Unknown`). The
   store must work again once the endpoint answers. They found that
   `DynamoStore::fenced` had no bound, now `with_fenced_timeout`.
-- **DSQL error handling** (`src/dsql.rs`, module `faults`, 13 tests, run with
+- **DSQL error handling** (`src/dsql.rs`, module `faults`, 17 tests besides
+  the black holes, run with
   `--features dsql`, no cluster). The real `DsqlStore` and tokio-postgres
   talk to a scripted Postgres server on 127.0.0.1 (`src/dsql_fake_pg.rs`)
   that answers each statement with rows, a row count, a SQLSTATE error or
@@ -1064,8 +1070,9 @@ produces a counterexample:
   The Rust driver is not translated to Lean. `Cancel.lean` assumes it keeps
   no protocol state outside the core across an await (`Claim` and `Shared`
   are local mirrors), that dropping its future sends nothing new, and that
-  `acquire` returning `None` for a lease that ran out before the caller
-  polled it is a cancel of a holding core. Tests drop every future at every
+  `acquire` discarding a lease that ran out before the caller polled it
+  (to return `None`, or to acquire again while `wait` remains) is a cancel
+  of a holding core. Tests drop every future at every
   await to back this up. Futurelock is outside the model; the await audit
   and tests cover it.
 - **The Shuttle tests cover the driver and the DSQL slot, not the network

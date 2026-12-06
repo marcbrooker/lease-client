@@ -127,7 +127,7 @@ configuration.
 
 | Scenario | Breaks | Expected | Result |
 |---|---|---|---|
-| Nominal | nothing | P1, P2, P3 hold | 5,488 acquisitions and 19,795 fenced writes, with no violation. Ambiguity was exercised: 1,476 writes were applied by the store but never acknowledged, and 57 acquisitions completed by recognising such a write by its writer nonce |
+| Nominal | nothing | P1, P2, P3 hold | 5,490 acquisitions and 19,725 fenced writes, with no violation. Ambiguity was exercised: 1,471 writes were applied by the store but never acknowledged, and 53 acquisitions completed by recognising such a write by its writer nonce |
 | Long pauses | A3: a client stalls 1–3 s between its check and its act, with heartbeats stopped | P1 fails, P2 and P3 hold | 1,029 P1 violations by acts, none by validity interval; 286 stale fenced writes rejected; no P2 or P3 violation |
 | Fast clock | A1: one client's clock runs 90% fast | P1 fails, P2 and P3 hold | 759 P1 violations by acts and 758 overlapping validity intervals; no P2 or P3 violation |
 | Crashes | nothing: holders crash or abandon, no other faults, waiters keep trying | P9 | someone acquires within the seed's P9 bound (1.42 s for the fixed configuration) after each of 1,299 holder crashes; P1 to P3 hold |

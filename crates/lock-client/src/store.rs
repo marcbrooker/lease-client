@@ -48,8 +48,9 @@ pub enum FencedOutcome {
     Applied,
     /// The lock record no longer names the session; nothing was applied.
     Rejected,
-    /// Nothing was applied, for a reason unrelated to the lock (a conflicting
-    /// transaction, throttling). Retrying may succeed.
+    /// Nothing was applied, for a reason other than a failed lock check (a
+    /// conflicting transaction, throttling; on DSQL also a takeover that
+    /// commits while the transaction is open). Retrying may succeed.
     Retry(String),
     /// The writes may or may not have been applied.
     Unknown(String),

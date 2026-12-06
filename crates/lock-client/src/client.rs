@@ -394,7 +394,8 @@ struct Driver<S> {
     clock: Clock,
     observer: Option<Observer>,
     steps: Option<StepObserver>,
-    /// Where nonces come from: `None` is the thread RNG; a seeded RNG only
+    /// Where nonces come from: `None` is the OS generator (`random_id`); a
+    /// seeded RNG only
     /// with the test hooks (`cfg(distributed_lock_test_hooks)`), so a
     /// simulation replays exactly.
     nonces: Option<Arc<Mutex<rand::rngs::StdRng>>>,
@@ -758,8 +759,8 @@ impl<S: Store> LockClient<S> {
         self
     }
 
-    /// Draws nonces from an RNG seeded with `seed` instead of the thread
-    /// RNG, so a simulation run replays exactly. For simulation only: every
+    /// Draws nonces from an RNG seeded with `seed` instead of the OS
+    /// generator, so a simulation run replays exactly. For simulation only: every
     /// client of a lock needs a different seed, or their nonces collide and
     /// one client can take another's write for its own (spec 3.4).
     #[cfg(distributed_lock_test_hooks)]
@@ -1030,11 +1031,12 @@ impl Lease {
     /// released.
     ///
     /// Release is best-effort (spec 3.3). `Ok` means the session has ended
-    /// and the release write was sent. If that write timed out, or met a
-    /// version that had moved on (a late heartbeat landing first), the store
-    /// may still name this client; the lock then expires on its own after one
-    /// lease. Either way, nothing may act on the lock after `release`
-    /// returns.
+    /// and a release write was attempted, unless the lock was already lost.
+    /// If that write timed out, was never sent, or met a version that had
+    /// moved on (a late heartbeat landing first), the store may still name
+    /// this client; the lock then expires on its own after one lease. Stop
+    /// acting on the lock before calling `release`: another client may take
+    /// it as soon as the release write lands, before `release` returns.
     pub async fn release(mut self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         // await-audit: task: the receiver is the holder task, spawned and always polled; it drops the receiver when it ends, which makes this return Err.

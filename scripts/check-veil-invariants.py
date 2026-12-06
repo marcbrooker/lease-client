@@ -14,7 +14,7 @@ false`), about 4 minutes.
 model with the P1 and P5 clauses added (scripts/veil_spec.py,
 INVARIANTS_P1). cvc5's answers are trusted, not reconstructed:
 reconstructing proofs for its verification conditions (2,736 at the time)
-did not finish within two hours. About 25 minutes and 9 GiB.
+did not finish within two hours. About 40 minutes and 30 GiB.
 
   python3 scripts/check-veil-invariants.py [--p1] [--dry-run]
 
@@ -30,7 +30,7 @@ from pathlib import Path
 
 from memguard import default_veil_src
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from memguard import default_veil_src  # noqa: E402
+from memguard import default_veil_src, physical_gib  # noqa: E402
 from veil_spec import spec_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,9 +64,11 @@ def main() -> int:
         log.unlink()
     # --keep for Spec: the refinement build imports it, so keep what was built.
     keep = [] if a.p1 else ["--keep"]
-    # VEIL_MEM_GIB sets the memory guard's cap, as for scripts/check-veil.sh
-    # (default 40% of physical memory).
-    cap = ["--mem-gib", os.environ["VEIL_MEM_GIB"]] if os.environ.get("VEIL_MEM_GIB") else []
+    # VEIL_MEM_GIB sets the memory guard's cap, as for scripts/check-veil.sh.
+    # The default is 40% of physical memory, but the P1 module peaks near
+    # 30 GiB, so for --p1 it is 75%.
+    mem = os.environ.get("VEIL_MEM_GIB") or (str(round(physical_gib() * 0.75, 1)) if a.p1 else "")
+    cap = ["--mem-gib", mem] if mem else []
     p = subprocess.run(
         [sys.executable, str(ROOT / "scripts/memguard.py"), *cap, str(WS), "--",
          sys.executable, str(BUILD), "build", str(WS), f"Models/LockClient/{module}.lean",

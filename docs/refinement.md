@@ -365,7 +365,8 @@ environment moves on, which `env` allows, so starvation is covered too.
 What the lemma rests on, and is argued rather than proved, since the driver
 is not translated: the driver keeps no protocol state outside the core state
 across an await; dropping its future sends nothing new; and `acquire`
-returning `None` for a lease that ran out before the caller polled it is a
-cancel of a `Holding` core. Futurelock (a wait on a resource an unpolled
+discarding a lease that ran out before the caller polled it (to return
+`None`, or to acquire again while `wait` remains, issue #1) is a cancel of a
+`Holding` core. Futurelock (a wait on a resource an unpolled
 future holds) is outside the model; `scripts/audit-awaits.py` checks that
 every such wait in the client is bounded or waits only on a spawned task.

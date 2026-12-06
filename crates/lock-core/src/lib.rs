@@ -40,7 +40,7 @@ pub struct Config {
     /// The lease written into the record; a waiter waits this long.
     pub lease: Millis,
     /// How long after its lease start a holder treats the lease as valid:
-    /// `(1 - rho) * (lease / (1 + rho) - delta)`, computed by the caller.
+    /// [`hold_window`]'s value, as [`config`] sets it.
     pub hold: Millis,
     /// How often a waiter re-reads the record while it waits (spec 3.1 step
     /// 3), so each heartbeat's new version restarts its timer promptly.

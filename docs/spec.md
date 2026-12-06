@@ -441,20 +441,29 @@ outcome ends the session.
 
 A release sent while a heartbeat is still unresolved (3.4) would have no
 version to expect, so the client waits for the resolution first, but only
-while the lease is valid. If it is still unresolved when the lease runs out,
-the client abandons it and sends no release; the lock expires on its own.
+while the lease is valid. If the heartbeat's write is answered `Unknown`,
+or the read resolving it fails, after the lease has run out, the client
+abandons it and sends no release; the lock expires on its own. (A resolution
+that shows the lock still held, even after the lease ran out, is followed
+by the release write.)
 Release only shortens the wait of the next acquirer, so giving it up costs
 liveness, never safety. The core makes this decision (`NotReleased`), and
 `step_release_spec` proves that a pending release sends no heartbeat and
 reads only while the lease is valid.
 
-Without a release pending the same bound applies: a heartbeat still
-unresolved when the lease runs out ends the session (`Expired`, reported as
-`LeaseStatus::Expired`), so a holder is told its lease is gone instead of
-reading forever. The cost is small: if the heartbeat did land, its lease
-would date from its own send time, at most about one heartbeat period after
-the old lease start, so giving up at the old lease's end forfeits at most
-that much lease to a store that comes back just in time.
+Without a release pending the same bound applies: a heartbeat answered
+`Unknown`, or whose resolving read fails, after the lease has run out ends
+the session (`Expired`, reported as `LeaseStatus::Expired`), so a holder is
+told its lease is gone instead of reading forever. A read after the lease
+ran out that shows the heartbeat did not land puts the holder back in
+`Holding` with the old lease start: not valid, but the next heartbeat, if
+it lands, makes the lease valid again from its own send time. The cost of
+giving up is small: if the heartbeat did land, its lease would date from
+its own send time, which is at most about one heartbeat period after the
+old lease start when the heartbeat before it was confirmed (unconfirmed
+heartbeats leave the lease start where it was), so giving up at the old
+lease's end forfeits at most that much lease to a store that comes back
+just in time.
 
 ### 3.4 Resolving `Unknown`
 
@@ -470,6 +479,10 @@ Read the record.
   landed, the client decides again as in 3.1 steps 2 and 3, from what the
   read showed, with the write still tracked as pending: a free lock is
   written again at once with a fresh nonce, a held one is waited out.
+- For a heartbeat, if `owner/fence` name this session at another version
+  and `writer` is not one of its outstanding nonces: a write it no longer
+  tracks landed. Keep the lock at that version with the old lease start
+  (P5).
 - Otherwise the session is lost (for heartbeats) or the acquire did not
   succeed (for acquires). An old request may still land later. That is safe:
   it can only succeed if nobody else has written since, and the resulting
