@@ -58,7 +58,8 @@ pub struct Config {
     /// Timeout for one store request. A write that times out is `Unknown`.
     /// At least 1 ms (spec P8).
     pub rpc_timeout: Duration,
-    /// The first delay before a failed read is retried. At least 1 ms.
+    /// The first delay before a failed read is retried. At least 1 ms; a
+    /// value above the heartbeat period acts as the heartbeat period.
     /// Later retries double it, up to the heartbeat period, and once the
     /// client's retry budget is spent every retry waits the full heartbeat
     /// period; each delay is jittered between half and all of its value. So
@@ -473,13 +474,27 @@ impl RetryBudget {
     /// The delay before the next retry, in milliseconds, before jitter:
     /// `base` doubled for each earlier failure in the streak, at most `cap`,
     /// or `cap` when the bucket is empty.
+    #[cfg(test)]
     fn delay(&mut self, base: u64, cap: u64) -> u64 {
+        let d = self.next_delay(base, cap);
+        self.spend();
+        d
+    }
+
+    /// `delay` without spending a token.
+    fn next_delay(&self, base: u64, cap: u64) -> u64 {
         if self.tokens < 1.0 {
             return cap;
         }
-        self.tokens -= 1.0;
         let doublings = self.streak.saturating_sub(1).min(32);
         base.saturating_mul(1u64 << doublings).min(cap)
+    }
+
+    /// Spends a token for a retry, if there is one.
+    fn spend(&mut self) {
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+        }
     }
 }
 
@@ -538,26 +553,56 @@ impl<S: Store> Driver<S> {
     }
 
     /// Waits before a failed read is retried (see [`RetryBudget`]), but
-    /// never past the acquisition deadline: once the deadline has passed the
-    /// core gives up on the next step, so there is nothing to wait for (spec
-    /// P8).
+    /// never past the deadline (an acquisition's, or the end of the lease
+    /// while a heartbeat is unresolved): once it has passed the core gives
+    /// up on the next step, so there is nothing to wait for (spec P8).
+    ///
+    /// The delay is capped at the heartbeat period, whatever
+    /// `retry_backoff` is (issue #14). If the delay would end after the last
+    /// moment a read can still be answered before the deadline
+    /// (`deadline - rpc_timeout`), the retry goes out at that moment
+    /// instead, so a store that came back in time is still seen (issue
+    /// #20). If that moment has passed too, the retry goes out as due if
+    /// that is by the deadline. Otherwise nothing is retried: the driver
+    /// wakes 1 ms past the deadline for the core to give up, and spends no
+    /// retry token (issue #23).
     async fn backoff(&self, deadline: Option<u64>) {
         let base = ms_floor("retry_backoff", self.cfg.retry_backoff).unwrap_or(u64::MAX);
-        let cap = base.max(self.core.poll);
+        let cap = self.core.poll;
         let (delay, streak) = {
-            let mut r = self.retries.lock().unwrap();
-            (r.delay(base, cap), r.streak)
+            let r = self.retries.lock().unwrap();
+            (r.next_delay(base, cap), r.streak)
         };
         // Equal jitter: half the delay, plus up to the other half, differing
         // between clients, so clients that failed together do not retry
         // together.
         let backoff = (delay / 2 + self.spread(delay - delay / 2, streak as u64)).max(1);
         let now = self.now();
+        let rpc = ms_ceil("rpc_timeout", self.cfg.rpc_timeout).unwrap_or(u64::MAX);
         let until = match deadline {
-            None => now.saturating_add(backoff),
+            None => Some(now.saturating_add(backoff)),
             Some(d) if now > d => return,
+            Some(d) => {
+                let last = d.saturating_sub(rpc);
+                let at = now.saturating_add(backoff);
+                if at <= last {
+                    Some(at)
+                } else if now < last {
+                    Some(last)
+                } else if at <= d {
+                    Some(at)
+                } else {
+                    None
+                }
+            }
+        };
+        let until = match until {
+            Some(t) => {
+                self.retries.lock().unwrap().spend();
+                t
+            }
             // Waking 1 ms past the deadline lets the core give up then.
-            Some(d) => now.saturating_add(backoff).min(d.saturating_add(1)),
+            None => deadline.unwrap_or(now).saturating_add(1),
         };
         if until > now {
             self.clock.sleep_until(until).await;
@@ -1137,16 +1182,20 @@ async fn holder_task<S: Store>(
         // random, from a per-process seed, so a simulation would not replay.
         // With both ready, the heartbeat goes first; the core then handles
         // the release while it is out.
+        // Overdue: the slot passed while an earlier heartbeat was being
+        // resolved.
+        let overdue = Instant::now() > next_beat;
         let mut ev = tokio::select! {
             biased;
             _ = rt::sleep_until(next_beat) => {
                 // Heartbeats missed while an earlier one was being
-                // resolved are not made up in a burst: this one goes out
-                // now, and the next a period from now.
+                // resolved are not made up in a burst: an overdue one goes
+                // out now, and the next a period from now (issue #21).
+                // Otherwise the schedule keeps its slots.
                 let period = driver.cfg.heartbeat_period;
                 next_beat += period;
                 let now = Instant::now();
-                if next_beat <= now {
+                if overdue || next_beat <= now {
                     next_beat = now + period;
                 }
                 Event::Renew

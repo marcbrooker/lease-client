@@ -525,8 +525,11 @@ async fn p8_holds_when_reads_hang() {
         );
         worst = worst.max(took);
     }
+    // Since issue #20 a retry that would start after `deadline -
+    // rpc_timeout` starts then instead, if it can, so few reads start at the
+    // deadline itself; the worst case seen comes within 100 ms of the bound.
     assert!(
-        worst >= Duration::from_millis(3500),
+        worst >= Duration::from_millis(3400),
         "worst case not exercised: {worst:?}"
     );
 }
@@ -963,4 +966,137 @@ async fn acquire_keeps_trying_after_a_slow_resolution() {
     assert_eq!(lease.fence(), 2);
     assert!(start.elapsed() < Duration::from_secs(30));
     // With a wait too short for resolution plus one lease, None is correct.
+}
+
+// Issue #20 (reproducer from the issue).
+/// A lease is kept when the store is back seconds before it runs out.
+#[tokio::test(start_paused = true)]
+async fn a_store_back_before_the_lease_runs_out_keeps_the_lease() {
+    /// Records when each read arrives.
+    struct Reads(Switchable, std::sync::Mutex<Vec<tokio::time::Instant>>);
+    impl Store for Reads {
+        async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
+            self.1.lock().unwrap().push(tokio::time::Instant::now());
+            self.0.read(key).await
+        }
+        async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
+            self.0.cas(key, expect, new).await
+        }
+    }
+    let c = Config::default();
+    let store = Arc::new(Reads(Switchable::new(), Default::default()));
+    let a = LockClient::with_owner(store.clone(), c, 18)
+        .unwrap()
+        .with_tokio_clock();
+    let start = tokio::time::Instant::now();
+    let mut lease = a.acquire("k", c.lease).await.unwrap().unwrap();
+    // The store is down from 4.9 s to 14.0 s; the hold window is 17,960 ms.
+    tokio::time::sleep_until(start + Duration::from_millis(4_900)).await;
+    store.0.set(PARTITIONED);
+    tokio::time::sleep_until(start + Duration::from_secs(14)).await;
+    store.0.set(WORKING);
+    let _ = tokio::time::timeout_at(start + c.lease, lease.wait_lost()).await;
+    let at = store.1.lock().unwrap().clone();
+    let reads: Vec<_> = at.iter().map(|t| (*t - start).as_millis()).collect();
+    let end = start.elapsed().as_millis();
+    let ctx = format!("reads at {reads:?} ms; lease ended at {end} ms");
+    assert_eq!(lease.status(), LeaseStatus::Held, "{ctx}");
+}
+
+// Issue #14 (reproducer from the issue).
+/// A failed read is retried within a heartbeat period, whatever
+/// `retry_backoff` is (README, "Retries and load").
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_is_retried_within_a_heartbeat_period() {
+    let c = Config {
+        retry_backoff: Duration::from_secs(30),
+        ..Config::default()
+    };
+    let store = Arc::new(Switchable::new());
+    let a = LockClient::with_owner(store.clone(), c, 1)
+        .unwrap()
+        .with_tokio_clock();
+    let start = tokio::time::Instant::now();
+    let mut lease = a.acquire("k", c.lease).await.unwrap().unwrap();
+    // The store is down from 4.9 s to 5.1 s: the heartbeat at 5 s is
+    // ambiguous and the read that resolves it fails.
+    tokio::time::sleep(Duration::from_millis(4_900)).await;
+    store.set(PARTITIONED);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    store.set(WORKING);
+    let _ = tokio::time::timeout(c.lease, lease.wait_lost()).await;
+    let at = store.cas_at.lock().unwrap().clone();
+    let writes: Vec<_> = at.iter().map(|t| (*t - start).as_millis()).collect();
+    let ctx = format!(
+        "writes sent at {writes:?} ms; lease {:?} at {} ms",
+        lease.status(),
+        start.elapsed().as_millis()
+    );
+    // No heartbeat is sent while the one at 5 s is unresolved, so the one
+    // due at 10 s is on time only if the read was retried within a period.
+    assert!(writes.get(2).is_some_and(|&t| t <= 10_000), "{ctx}");
+    assert_eq!(lease.status(), LeaseStatus::Held, "{ctx}");
+}
+
+// Issue #23 (reproducer from the issue).
+/// A failed read that is not retried spends no retry token (README,
+/// "Retries and load").
+#[tokio::test(start_paused = true)]
+async fn a_read_that_is_not_retried_spends_no_retry_token() {
+    let mut seen = Vec::new();
+    for unretried in [9, 10] {
+        let store = Arc::new(Switchable::new());
+        let c = LockClient::with_owner(store.clone(), Config::default(), 1)
+            .unwrap()
+            .with_tokio_clock();
+        // Reads fail, and with no wait none of them is retried.
+        store.set(PARTITIONED);
+        for _ in 0..unretried {
+            assert!(c.acquire("k", Duration::ZERO).await.unwrap().is_none());
+        }
+        // The store answers three requests, which resets the doubling.
+        store.set(WORKING);
+        let lease = c.acquire("k", Duration::ZERO).await.unwrap().unwrap();
+        lease.release().await.unwrap();
+        // The lock is free, one read fails, and there are 500 ms to retry it.
+        store.set(PARTITIONED);
+        let start = tokio::time::Instant::now();
+        let (got, ()) = tokio::join!(c.acquire("k", Duration::from_millis(500)), async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            store.set(WORKING);
+        });
+        seen.push((unretried, got.unwrap().is_some(), start.elapsed()));
+    }
+    assert!(
+        seen.iter().all(|s| s.1),
+        "(unretried reads, acquired, after): {seen:?}"
+    );
+}
+
+// Issue #21 (reproducer from the issue).
+/// After one missed heartbeat the overdue one goes out at once and the next
+/// a period later (README, "Retries and load").
+#[tokio::test(start_paused = true)]
+async fn the_heartbeat_after_an_overdue_one_is_a_period_later() {
+    let c = Config::default();
+    let store = Arc::new(Switchable::new());
+    let a = LockClient::with_owner(store.clone(), c, 1)
+        .unwrap()
+        .with_tokio_clock();
+    let start = tokio::time::Instant::now();
+    let lease = a.acquire("k", c.lease).await.unwrap().unwrap();
+    // The heartbeat at 5 s is ambiguous. It is resolved after the one due at
+    // 10 s was missed and before the one due at 15 s.
+    store.set(PARTITIONED);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    store.set(WORKING);
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(lease.status(), LeaseStatus::Held);
+    let at = store.cas_at.lock().unwrap().clone();
+    let writes: Vec<_> = at.iter().map(|t| (*t - start).as_millis()).collect();
+    let period = c.heartbeat_period.as_millis();
+    assert!(
+        writes.windows(2).all(|w| w[1] - w[0] >= period),
+        "writes sent at {writes:?} ms"
+    );
 }

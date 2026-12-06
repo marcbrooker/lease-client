@@ -297,10 +297,15 @@ The client bounds what it adds:
 - **Failed reads** (while acquiring, while resolving a write whose outcome
   is unknown, and while resolving a heartbeat) are retried after
   `retry_backoff`, doubled for each consecutive failed request of the
-  client, up to the heartbeat period. Retries spend from a token bucket per
-  `LockClient`: 10 tokens, refilled by a tenth of a token for each request
-  the store answers. With the bucket empty, every retry waits the full
-  heartbeat period. Each delay is jittered between half and all of its
+  client, up to the heartbeat period (whatever `retry_backoff` is). Each
+  retry spends a token from a bucket per `LockClient`: 10 tokens, refilled
+  by a tenth of a token for each request the store answers; a failed read
+  that is not retried spends none. With the bucket empty, every retry waits
+  the full heartbeat period. A retry is never put off past the last moment
+  a read can still be answered before the deadline (the acquisition's, or
+  the end of the lease while a heartbeat is unresolved): it goes out
+  `rpc_timeout` before the deadline instead, so a store that came back in
+  time is seen. Each delay is jittered between half and all of its
   value, so clients that failed together do not retry together. A waiter
   facing a failing store therefore reads about as often as it polls a
   healthy one, once per heartbeat period, instead of every `retry_backoff`.
