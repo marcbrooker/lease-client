@@ -26,7 +26,7 @@ verification/aeneas (scripts/verify-aeneas.sh) and the joint workspace
 extraction tools (scripts/install-aeneas-tools.sh). If the script is killed
 midway, your files are untouched; the next run replaces the worktree.
 
-  python3 scripts/proof_mutants.py              # all mutants, about 3 hours
+  python3 scripts/proof_mutants.py              # all mutants, about 30 minutes
   python3 scripts/proof_mutants.py --committed  # HEAD only, ignoring local changes
   python3 scripts/proof_mutants.py --list
   python3 scripts/proof_mutants.py config-poll  # one mutant

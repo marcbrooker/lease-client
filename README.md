@@ -352,7 +352,7 @@ builds Rust runs `--quick` first:
 | `--model` | the nine Veil model checks (13.5 GiB), then the proofs | `Protocol.lean` | ~10 min |
 | `--proofs` | the Aeneas and refinement proofs | `verification/aeneas` or `refinement` | ~1 min warm |
 | `--relation` | the monitor's `R`, `E` and `CmdR` against `Relation.lean` | the monitor, `Relation.lean` | ~1 min |
-| `--mutants` | cancellation, simulation and proof mutants: each must be caught | after changing a test or a proof | ~3.5 h |
+| `--mutants` | cancellation, simulation and proof mutants: each must be caught | after changing a test or a proof | ~45 min |
 | `--dynamodb`, `--dsql` | conformance against the real service (below) | a backend or the codec | |
 | `--all` | every level but the real services | before a release | ~1.5 h |
 
@@ -667,7 +667,7 @@ Separately:
   not covered").
 
 **Evidence the proofs constrain behaviour.** `python3
-scripts/proof_mutants.py` (about 3 hours) applies each of these small
+scripts/proof_mutants.py` (about 30 minutes) applies each of these small
 mutations in a separate worktree, rebuilds, and requires the named proof
 to fail:
 
