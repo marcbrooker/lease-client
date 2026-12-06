@@ -75,7 +75,9 @@ enum Slot<C> {
     Empty,
     /// A connect running in its own task, so a request that is cancelled
     /// while it waits (the driver's `rpc_timeout`) does not cancel it.
-    Connecting(JoinHandle<Result<C, StoreError>>),
+    /// The connect's result comes with when it finished, since the
+    /// request that started it may have given up long before.
+    Connecting(JoinHandle<(Result<C, StoreError>, Instant)>),
     Ready(C),
 }
 
@@ -238,38 +240,64 @@ where
             .await
             .map_err(|_| StoreError::Transient("timed out waiting for the connection".into()))?,
     };
-    if matches!(&*guard, Slot::Ready(c) if c.is_closed()) {
-        *guard = Slot::Empty;
-    }
-    if matches!(*guard, Slot::Empty) {
-        let held = reconnect.lock().unwrap().holding_off(Instant::now());
-        if let Some(e) = held {
-            return Err(e);
-        }
-        *guard = Slot::Connecting(rt::spawn(connector()));
-    }
-    let connected = match &mut *guard {
-        // Awaited by reference: aborting this task leaves the connect task
-        // and its handle in the slot.
-        // await-audit: task: the connect runs in its own spawned task, bounded by the 10 s connect timeout; this waits on its handle by reference.
-        Slot::Connecting(h) => Some(h.await),
-        _ => None,
-    };
-    match connected {
-        Some(Ok(Ok(c))) => {
-            reconnect.lock().unwrap().succeeded();
-            *guard = Slot::Ready(c);
-        }
-        Some(Ok(Err(e))) => {
+    // A connect that a request gave up on stays in the slot, and may finish
+    // long before the next request comes: if it failed, its hold-off counts
+    // from when it failed, and once that is over this request connects
+    // again; if its connection has closed meanwhile, this request connects
+    // again too (issue #27). One fresh connect at most per request.
+    let arrived = Instant::now();
+    let mut fresh = false;
+    loop {
+        if matches!(&*guard, Slot::Ready(c) if c.is_closed()) {
             *guard = Slot::Empty;
-            reconnect.lock().unwrap().failed(Instant::now(), &e);
-            return Err(e);
         }
-        Some(Err(e)) => {
-            *guard = Slot::Empty;
-            return Err(StoreError::Transient(format!("connect task failed: {e}")));
+        if matches!(*guard, Slot::Empty) {
+            let held = reconnect.lock().unwrap().holding_off(Instant::now());
+            if let Some(e) = held {
+                return Err(e);
+            }
+            let connect = connector();
+            *guard = Slot::Connecting(rt::spawn(async move {
+                // await-audit: bounded: the connector bounds itself (the DSQL connect has a 10 s limit).
+                let r = connect.await;
+                (r, Instant::now())
+            }));
+            fresh = true;
         }
-        None => {}
+        let connected = match &mut *guard {
+            // Awaited by reference: aborting this task leaves the connect task
+            // and its handle in the slot.
+            // await-audit: task: the connect runs in its own spawned task, bounded by the 10 s connect timeout; this waits on its handle by reference.
+            Slot::Connecting(h) => Some(h.await),
+            _ => None,
+        };
+        match connected {
+            Some(Ok((Ok(c), _))) => {
+                reconnect.lock().unwrap().succeeded();
+                *guard = Slot::Ready(c);
+                if !fresh && matches!(&*guard, Slot::Ready(c) if c.is_closed()) {
+                    continue;
+                }
+            }
+            Some(Ok((Err(e), at))) => {
+                *guard = Slot::Empty;
+                let held = {
+                    let mut r = reconnect.lock().unwrap();
+                    r.failed(at, &e);
+                    r.holding_off(Instant::now()).is_some()
+                };
+                if !fresh && at < arrived && !held {
+                    continue;
+                }
+                return Err(e);
+            }
+            Some(Err(e)) => {
+                *guard = Slot::Empty;
+                return Err(StoreError::Transient(format!("connect task failed: {e}")));
+            }
+            None => {}
+        }
+        break;
     }
     let mut slot = Discard {
         conn: &mut guard,
@@ -288,4 +316,88 @@ where
     };
     slot.done = true;
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    struct Fake;
+
+    impl Conn for Fake {
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    /// Issue #27 (reproducer from the issue). A request an hour after a
+    /// connect failed unseen connects again.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_long_after_a_failed_connect_connects() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let n = connects.clone();
+        // The first connect fails after 3 s; later ones succeed at once.
+        let slot = ConnSlot::new(Arc::new(move || {
+            let first = n.fetch_add(1, SeqCst) == 0;
+            Box::pin(async move {
+                if first {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    return Err(StoreError::Fatal("28P01 (the first connect)".into()));
+                }
+                Ok(Fake)
+            })
+        }));
+        // A request gives up after 2 s, the default `rpc_timeout`.
+        let request = slot.with_conn(None, None, |_: &mut Fake| Box::pin(async {}));
+        let gave_up = tokio::time::timeout(Duration::from_secs(2), request).await;
+        assert!(gave_up.is_err());
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        // The request an hour later, and the connects started.
+        let out = slot
+            .with_conn(None, None, |_: &mut Fake| Box::pin(async {}))
+            .await;
+        assert_eq!((out, connects.load(SeqCst)), (Ok(Some(())), 2));
+    }
+
+    struct Closing(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Conn for Closing {
+        fn is_closed(&self) -> bool {
+            self.0.load(SeqCst)
+        }
+    }
+
+    /// Issue #27, its second case. A connect a request gave up on succeeds,
+    /// and its server closes the connection before the next request: that
+    /// request connects again instead of using the closed connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_connection_that_closed_is_replaced() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let first_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (n, fc) = (connects.clone(), first_closed.clone());
+        let slot = ConnSlot::new(Arc::new(move || {
+            let first = n.fetch_add(1, SeqCst) == 0;
+            let fc = fc.clone();
+            Box::pin(async move {
+                if first {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    return Ok(Closing(fc));
+                }
+                Ok(Closing(Arc::default()))
+            })
+        }));
+        let request = slot.with_conn(None, None, |_: &mut Closing| Box::pin(async {}));
+        assert!(tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        first_closed.store(true, SeqCst);
+        let out = slot
+            .with_conn(None, None, |c: &mut Closing| {
+                Box::pin(async move { c.is_closed() })
+            })
+            .await;
+        assert_eq!((out, connects.load(SeqCst)), (Ok(Some(false)), 2));
+    }
 }
