@@ -22,7 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use distributed_lock_client::dsql::{DsqlAdmin, DsqlStore};
+use distributed_lock_client::dsql::{DsqlAdmin, DsqlStore, Statement};
 use distributed_lock_client::*;
 
 fn cfg() -> Config {
@@ -117,7 +117,12 @@ async fn dsql_life_cycle() {
                   ON CONFLICT (key) DO UPDATE SET value = excluded.value";
     let v1: i64 = 1;
     assert_eq!(
-        store.fenced(&guard, &[(insert, &[&resource, &v1])]).await,
+        store
+            .fenced(
+                &guard,
+                vec![Statement::new(insert).bind(resource.clone()).bind(v1)]
+            )
+            .await,
         FencedOutcome::Applied
     );
 
@@ -138,7 +143,12 @@ async fn dsql_life_cycle() {
 
     let v99: i64 = 99;
     assert_eq!(
-        store.fenced(&guard, &[(insert, &[&resource, &v99])]).await,
+        store
+            .fenced(
+                &guard,
+                vec![Statement::new(insert).bind(resource.clone()).bind(v99)]
+            )
+            .await,
         FencedOutcome::Rejected
     );
 
@@ -247,7 +257,7 @@ async fn race(check: Check) -> (FencedOutcome, FencedOutcome, u64, u64) {
                     store_a
                         .fenced_with_pause(
                             &guard_a,
-                            &[(insert, &[&id, &fence, &owner])],
+                            vec![Statement::new(insert).bind(id).bind(fence).bind(owner)],
                             reached_tx,
                             resume_rx,
                         )
@@ -273,7 +283,13 @@ async fn race(check: Check) -> (FencedOutcome, FencedOutcome, u64, u64) {
     let id_b = format!("{run}/b");
     let (fence_b, owner_b) = (guard_b.fence as i64, guard_b.owner as i64);
     let out_b = store_b
-        .fenced(&guard_b, &[(insert, &[&id_b, &fence_b, &owner_b])])
+        .fenced(
+            &guard_b,
+            vec![Statement::new(insert)
+                .bind(id_b)
+                .bind(fence_b)
+                .bind(owner_b)],
+        )
         .await;
 
     resume_tx.send(()).unwrap();
@@ -332,7 +348,10 @@ async fn dsql_lock_role_is_least_privilege() {
         .unwrap();
     let guard = lease.guard().unwrap();
     let delete = format!("DELETE FROM {RECORDS} WHERE key = $1");
-    let out = c.store().fenced(&guard, &[(&delete, &[&key])]).await;
+    let out = c
+        .store()
+        .fenced(&guard, vec![Statement::new(delete).bind(key.clone())])
+        .await;
     assert!(
         matches!(&out, FencedOutcome::Fatal(m) if m.contains("42501")),
         "DELETE on the lock table: {out:?}"

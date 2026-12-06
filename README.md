@@ -167,8 +167,11 @@ the client's clock.
 - DynamoDB: `store.fenced(&guard, items)` takes `TransactWriteItem`s and adds
   a `ConditionCheck` on the lock record. The items must not write to the lock
   table; `fenced` refuses ones that do, without sending anything.
-- DSQL: `store.fenced(&guard, &[(sql, params), ...])` runs the statements in a
-  transaction that first updates the lock row, conditional on the guard.
+- DSQL: `store.fenced(&guard, vec![Statement::new(sql).bind(a).bind(b), ...])`
+  runs the statements in a transaction that first updates the lock row,
+  conditional on the guard. Statements own their parameters, because the
+  transaction runs in a task of its own: a caller that stops polling
+  `fenced` does not hold the store's connection.
   Updating the row, not only reading it, is what makes DSQL abort the
   transaction if a takeover commits while it is open (A6). The statements
   must not write to the lock table; that is not checked. Keep the transaction
@@ -830,8 +833,9 @@ produces a counterexample:
 
 - **Cancellation and starvation** (`crates/lock-client/tests/cancellation.rs`).
   `acquire` and `release` are dropped at every await they have, and
-  `acquire` is also left unpolled for three leases at each. A test store yields before and after every operation, so a
-  drop can come before a request, with a write applied and its reply unseen,
+  `acquire` is also left unpolled for three leases at each. A test store
+  yields before and after every operation, so a drop can come before a
+  request, with a write applied and its reply unseen,
   or at a timer. After a dropped `acquire` or `release`, a second client
   takes the lock within the P9 bound with a larger fence, and nothing keeps
   writing the record; a live holder is never disturbed. A dropped `acquire`
@@ -840,7 +844,12 @@ produces a counterexample:
   never a lease that is dead on arrival. Two tests check futurelock: an
   `acquire` stays bounded behind another that holds a one-connection store,
   and DSQL's `fenced` bounds its wait for the connection
-  (`with_fenced_wait`).
+  (`with_fenced_wait`). On DSQL every request runs in a task of its own
+  (`ConnSlot::with_conn`), so a store future the caller keeps but does not
+  poll does not hold the connection: an `acquire` or a queued `fenced` left
+  unpolled no longer costs the client's lease on another key (issues #12,
+  #19; `an_unpolled_acquire_does_not_cost_another_keys_lease`,
+  `a_queued_fenced_left_unpolled_does_not_cost_another_keys_lease`).
 - **More drops** (`tests/cancellation.rs`, `src/dsql.rs`). A `Lease` is
   dropped with its holder task at each store await: the next client takes
   over within the bound, and nothing the holder had in flight lands after the

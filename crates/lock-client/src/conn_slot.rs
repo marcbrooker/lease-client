@@ -95,17 +95,17 @@ impl<C> Drop for Discard<'_, C> {
 
 /// The one connection, and how to get a new one.
 pub struct ConnSlot<C> {
-    slot: AsyncMutex<Slot<C>>,
+    slot: Arc<AsyncMutex<Slot<C>>>,
     /// After a failed connect, when the next may start (`Reconnect`).
-    reconnect: Mutex<Reconnect>,
+    reconnect: Arc<Mutex<Reconnect>>,
     connector: Connector<C>,
 }
 
 impl<C: Conn> ConnSlot<C> {
     pub fn new(connector: Connector<C>) -> Self {
         ConnSlot {
-            slot: AsyncMutex::new(Slot::Empty),
-            reconnect: Mutex::default(),
+            slot: Arc::new(AsyncMutex::new(Slot::Empty)),
+            reconnect: Arc::default(),
             connector,
         }
     }
@@ -140,98 +140,152 @@ impl<C: Conn> ConnSlot<C> {
         return self.slot.try_lock().is_some();
     }
 
-    /// Runs `f` on a live connection, reconnecting if the old one closed.
+    /// Runs `f` on a live connection, reconnecting if the old one closed,
+    /// and returns what it returned, or `Ok(None)` if `f` ran out of
+    /// `limit`.
     ///
-    /// If this future is dropped before `f` finishes (the driver's
-    /// `rpc_timeout`, or a caller's), the connection is discarded: it may be
-    /// half-open, or still carry the unfinished request, and `is_closed()`
-    /// would not say so until TCP gives up. The next call reconnects. A
-    /// request abandoned this way is one the driver already treats as
-    /// `Unknown`.
+    /// The whole request (the wait for the connection, the reconnect if one
+    /// is needed, and `f`) runs in its own task, not in the caller's future.
+    /// So a caller that polls this once and then keeps the future without
+    /// polling it does not hold the connection: the task runs to its end,
+    /// within `wait` and `limit`, and the next request gets the connection.
+    /// Before, such a future held the connection for as long as the caller
+    /// kept it, and the client's heartbeats on other keys could not get
+    /// through (issues #12, #19).
     ///
-    /// A reconnect runs in its own task. If the request waiting for it is
-    /// cancelled, the connect goes on, and the next request waits for the
-    /// same connect instead of starting a new one, so a connect slower than
-    /// `rpc_timeout` still completes and fills the slot.
+    /// Dropping this future aborts the task. If `f` had started, the
+    /// connection is discarded: it may be half-open, or still carry the
+    /// unfinished request, and `is_closed()` would not say so until TCP
+    /// gives up. The next call reconnects. A request abandoned this way is
+    /// one the driver already treats as `Unknown`. A request that had not
+    /// yet been given the connection has sent nothing.
     ///
-    /// `wait` bounds the wait for the connection mutex (`None`: unbounded,
-    /// for callers the driver already times out). A request that gives up
-    /// there has sent nothing.
-    pub async fn with_conn<T>(
-        &self,
-        wait: Option<Duration>,
-        f: impl AsyncFnOnce(&mut C) -> T,
-    ) -> Result<T, StoreError> {
-        let out = self.with_conn_limit(wait, None, f).await?;
-        Ok(out.expect("no limit, so `f` ran to the end"))
-    }
-
-    /// `with_conn`, with `f` given at most `limit` on the connection
-    /// (`None`: no limit). If `f` runs out of time it is dropped, the
-    /// connection is discarded as for a cancelled request, and this returns
-    /// `Ok(None)`: `f` has started, so it may have sent something.
-    pub async fn with_conn_limit<T>(
+    /// A reconnect runs in a task of its own too. If the request waiting for
+    /// it is aborted, the connect goes on, and the next request waits for
+    /// the same connect instead of starting a new one, so a connect slower
+    /// than `rpc_timeout` still completes and fills the slot.
+    ///
+    /// `wait` bounds the wait for the connection (`None`: unbounded; every
+    /// holder is bounded by its own `limit`). A request that gives up there
+    /// has sent nothing. `limit` bounds `f` once it has the connection
+    /// (`None`: no limit). If `f` runs out of time, the connection is
+    /// discarded as for an aborted request: `f` has started, so it may have
+    /// sent something.
+    pub async fn with_conn<T, F>(
         &self,
         wait: Option<Duration>,
         limit: Option<Duration>,
-        f: impl AsyncFnOnce(&mut C) -> T,
-    ) -> Result<Option<T>, StoreError> {
-        let mut guard = match wait {
-            // await-audit: bounded: only `read` and `cas` pass `None`, and the driver wraps both in rpc_timeout; `fenced` passes Some(fenced_wait) and is bounded below.
-            None => self.slot.lock().await,
-            Some(d) => rt::timeout(d, self.slot.lock()).await.map_err(|_| {
-                StoreError::Transient("timed out waiting for the connection".into())
-            })?,
-        };
-        if matches!(&*guard, Slot::Ready(c) if c.is_closed()) {
-            *guard = Slot::Empty;
+        f: F,
+    ) -> Result<Option<T>, StoreError>
+    where
+        T: Send + 'static,
+        F: for<'c> FnOnce(&'c mut C) -> Pin<Box<dyn Future<Output = T> + Send + 'c>>
+            + Send
+            + 'static,
+    {
+        let task = AbortOnDrop(rt::spawn(request(
+            self.slot.clone(),
+            self.reconnect.clone(),
+            self.connector.clone(),
+            wait,
+            limit,
+            f,
+        )));
+        // await-audit: task: the request runs in its own spawned task, bounded by `wait` and `limit` (and every other holder of the slot is bounded alike); dropping this aborts it.
+        match task.await {
+            Ok(r) => r,
+            Err(e) => Err(StoreError::Transient(format!("request task failed: {e}"))),
         }
-        if matches!(*guard, Slot::Empty) {
-            let held = self.reconnect.lock().unwrap().holding_off(Instant::now());
-            if let Some(e) = held {
-                return Err(e);
-            }
-            *guard = Slot::Connecting(rt::spawn((self.connector)()));
-        }
-        let connected = match &mut *guard {
-            // Awaited by reference: dropping this future leaves the task
-            // and its handle in the slot.
-            // await-audit: task: the connect runs in its own spawned task, bounded by the 10 s connect timeout; this waits on its handle by reference.
-            Slot::Connecting(h) => Some(h.await),
-            _ => None,
-        };
-        match connected {
-            Some(Ok(Ok(c))) => {
-                self.reconnect.lock().unwrap().succeeded();
-                *guard = Slot::Ready(c);
-            }
-            Some(Ok(Err(e))) => {
-                *guard = Slot::Empty;
-                self.reconnect.lock().unwrap().failed(Instant::now(), &e);
-                return Err(e);
-            }
-            Some(Err(e)) => {
-                *guard = Slot::Empty;
-                return Err(StoreError::Transient(format!("connect task failed: {e}")));
-            }
-            None => {}
-        }
-        let mut slot = Discard {
-            conn: &mut guard,
-            done: false,
-        };
-        let Slot::Ready(client) = &mut *slot.conn else {
-            unreachable!("connected above");
-        };
-        let out = match limit {
-            None => f(client).await,
-            Some(d) => match rt::timeout(d, f(client)).await {
-                Ok(out) => out,
-                // `slot` is not done, so dropping it discards the connection.
-                Err(_) => return Ok(None),
-            },
-        };
-        slot.done = true;
-        Ok(Some(out))
     }
+}
+
+/// Aborts the task when dropped.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = <JoinHandle<T> as Future>::Output;
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+/// One request, in its own task (`ConnSlot::with_conn`).
+async fn request<C, T, F>(
+    slot: Arc<AsyncMutex<Slot<C>>>,
+    reconnect: Arc<Mutex<Reconnect>>,
+    connector: Connector<C>,
+    wait: Option<Duration>,
+    limit: Option<Duration>,
+    f: F,
+) -> Result<Option<T>, StoreError>
+where
+    C: Conn,
+    F: for<'c> FnOnce(&'c mut C) -> Pin<Box<dyn Future<Output = T> + Send + 'c>>,
+{
+    let mut guard = match wait {
+        // await-audit: bounded: every holder of the slot is a request task bounded by its own `wait` and `limit`, and a connect is bounded by the connect timeout.
+        None => slot.lock_owned().await,
+        Some(d) => rt::timeout(d, slot.lock_owned())
+            .await
+            .map_err(|_| StoreError::Transient("timed out waiting for the connection".into()))?,
+    };
+    if matches!(&*guard, Slot::Ready(c) if c.is_closed()) {
+        *guard = Slot::Empty;
+    }
+    if matches!(*guard, Slot::Empty) {
+        let held = reconnect.lock().unwrap().holding_off(Instant::now());
+        if let Some(e) = held {
+            return Err(e);
+        }
+        *guard = Slot::Connecting(rt::spawn(connector()));
+    }
+    let connected = match &mut *guard {
+        // Awaited by reference: aborting this task leaves the connect task
+        // and its handle in the slot.
+        // await-audit: task: the connect runs in its own spawned task, bounded by the 10 s connect timeout; this waits on its handle by reference.
+        Slot::Connecting(h) => Some(h.await),
+        _ => None,
+    };
+    match connected {
+        Some(Ok(Ok(c))) => {
+            reconnect.lock().unwrap().succeeded();
+            *guard = Slot::Ready(c);
+        }
+        Some(Ok(Err(e))) => {
+            *guard = Slot::Empty;
+            reconnect.lock().unwrap().failed(Instant::now(), &e);
+            return Err(e);
+        }
+        Some(Err(e)) => {
+            *guard = Slot::Empty;
+            return Err(StoreError::Transient(format!("connect task failed: {e}")));
+        }
+        None => {}
+    }
+    let mut slot = Discard {
+        conn: &mut guard,
+        done: false,
+    };
+    let Slot::Ready(client) = &mut *slot.conn else {
+        unreachable!("connected above");
+    };
+    let out = match limit {
+        None => f(client).await,
+        Some(d) => match rt::timeout(d, f(client)).await {
+            Ok(out) => out,
+            // `slot` is not done, so dropping it discards the connection.
+            Err(_) => return Ok(None),
+        },
+    };
+    slot.done = true;
+    Ok(Some(out))
 }

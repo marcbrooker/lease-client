@@ -62,6 +62,42 @@ pub struct DsqlStore {
     fenced_wait: Duration,
     /// How long `fenced`'s transaction may hold the connection.
     fenced_timeout: Duration,
+    /// How long a `read` or `cas` may hold the connection.
+    request_timeout: Duration,
+}
+
+/// One SQL statement for [`DsqlStore::fenced`], with its parameters, owned:
+/// the transaction runs in its own task (see `fenced`).
+///
+/// ```ignore
+/// let st = Statement::new("UPDATE acct SET v = $2 WHERE id = $1")
+///     .bind("a".to_string())
+///     .bind(90i64);
+/// ```
+pub struct Statement {
+    sql: String,
+    params: Vec<Box<dyn ToSql + Send + Sync>>,
+}
+
+impl Statement {
+    pub fn new(sql: impl Into<String>) -> Self {
+        Statement {
+            sql: sql.into(),
+            params: vec![],
+        }
+    }
+
+    /// Adds the next parameter (`$1`, `$2`, ... in order).
+    pub fn bind(mut self, v: impl ToSql + Send + Sync + 'static) -> Self {
+        self.params.push(Box::new(v));
+        self
+    }
+}
+
+impl std::fmt::Debug for Statement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Statement({:?}, {} params)", self.sql, self.params.len())
+    }
 }
 
 /// A connection: the client and the task that drives its socket.
@@ -383,6 +419,7 @@ impl DsqlStore {
             })),
             fenced_wait: Duration::from_secs(5),
             fenced_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
         })
     }
 
@@ -395,17 +432,6 @@ impl DsqlStore {
             Login::Role(&self.role),
         )
         .await
-    }
-
-    /// Runs `f` on the store's connection (`ConnSlot::with_conn`). `wait`
-    /// bounds the wait for the connection (`None`: unbounded, for callers
-    /// the driver already times out).
-    async fn with_conn<T>(
-        &self,
-        wait: Option<Duration>,
-        f: impl AsyncFnOnce(&mut PgConn) -> T,
-    ) -> Result<T, StoreError> {
-        self.conn.with_conn(wait, f).await
     }
 
     async fn read_on(
@@ -473,6 +499,16 @@ impl DsqlStore {
         self
     }
 
+    /// How long a `read` or `cas` may hold the store's one connection once
+    /// it has it. The default is 5 s. The driver's `rpc_timeout` ends its
+    /// own wait sooner, but the request runs in its own task (see
+    /// `ConnSlot::with_conn`), and this bounds that task, so the connection
+    /// is free again within it however the caller polls.
+    pub fn with_request_timeout(mut self, limit: Duration) -> Self {
+        self.request_timeout = limit;
+        self
+    }
+
     /// Applies `statements` in one transaction that first writes the lock row
     /// conditional on it still naming `guard`'s session (spec 3.5, P3).
     ///
@@ -494,11 +530,14 @@ impl DsqlStore {
     /// then aborts as `Retry`). Moving it to its own connection would not
     /// help: it writes the lock row and so does every heartbeat, so a long
     /// transaction would conflict with the next heartbeat and abort instead.
-    pub async fn fenced(
-        &self,
-        guard: &FenceGuard,
-        statements: &[(&str, &[&(dyn ToSql + Sync)])],
-    ) -> FencedOutcome {
+    ///
+    /// The transaction runs in its own task, so `statements` are owned
+    /// ([`Statement`]). A caller that polls `fenced` once and then keeps the
+    /// future without polling it does not hold the connection: the task
+    /// runs to its end, within `fenced_wait` and `fenced_timeout` (issue
+    /// #19). Dropping the future aborts the task; nothing is committed
+    /// unless `COMMIT` was already sent.
+    pub async fn fenced(&self, guard: &FenceGuard, statements: Vec<Statement>) -> FencedOutcome {
         self.fenced_inner(guard, statements, None).await
     }
 
@@ -512,7 +551,7 @@ impl DsqlStore {
     pub async fn fenced_with_pause(
         &self,
         guard: &FenceGuard,
-        statements: &[(&str, &[&(dyn ToSql + Sync)])],
+        statements: Vec<Statement>,
         reached: tokio::sync::oneshot::Sender<()>,
         resume: tokio::sync::oneshot::Receiver<()>,
     ) -> FencedOutcome {
@@ -543,39 +582,48 @@ impl DsqlStore {
     async fn fenced_inner(
         &self,
         guard: &FenceGuard,
-        statements: &[(&str, &[&(dyn ToSql + Sync)])],
+        statements: Vec<Statement>,
         pause: Option<Pause>,
     ) -> FencedOutcome {
         let table = self.table.clone();
+        let guard = guard.clone();
         // Set just before `COMMIT` is sent: a transaction that runs out of
         // time before then cannot have committed.
-        let committing = std::sync::atomic::AtomicBool::new(false);
+        let committing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = committing.clone();
         let r = self
             .conn
-            .with_conn_limit(
+            .with_conn(
                 Some(self.fenced_wait),
                 Some(self.fenced_timeout),
-                async |c| {
-                    let tx = c.transaction().await?;
-                    // A no-op update, so the lock row joins this transaction's
-                    // write set (A6).
-                    let lock_sql = format!(
-                        "UPDATE {table} SET writer = writer \
-                     WHERE key = $1 AND owner = $2 AND fence = $3 AND released = false"
-                    );
-                    let params: [&(dyn ToSql + Sync); 3] =
-                        [&guard.key, &(guard.owner as i64), &(guard.fence as i64)];
-                    if tx.execute(&lock_sql, &params).await? != 1 {
-                        tx.rollback().await?;
-                        return Ok::<_, Fenced>(false);
-                    }
-                    Self::pause(pause).await;
-                    for (sql, params) in statements {
-                        tx.execute(*sql, params).await?;
-                    }
-                    committing.store(true, std::sync::atomic::Ordering::SeqCst);
-                    tx.commit().await.map_err(Fenced::AtCommit)?;
-                    Ok(true)
+                move |c: &mut PgConn| {
+                    Box::pin(async move {
+                        let tx = c.transaction().await?;
+                        // A no-op update, so the lock row joins this
+                        // transaction's write set (A6).
+                        let lock_sql = format!(
+                            "UPDATE {table} SET writer = writer \
+                             WHERE key = $1 AND owner = $2 AND fence = $3 AND released = false"
+                        );
+                        let (owner, fence) = (guard.owner as i64, guard.fence as i64);
+                        let params: [&(dyn ToSql + Sync); 3] = [&guard.key, &owner, &fence];
+                        if tx.execute(&lock_sql, &params).await? != 1 {
+                            tx.rollback().await?;
+                            return Ok::<_, Fenced>(false);
+                        }
+                        Self::pause(pause).await;
+                        for st in &statements {
+                            let params: Vec<&(dyn ToSql + Sync)> = st
+                                .params
+                                .iter()
+                                .map(|p| &**p as &(dyn ToSql + Sync))
+                                .collect();
+                            tx.execute(st.sql.as_str(), &params).await?;
+                        }
+                        sent.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tx.commit().await.map_err(Fenced::AtCommit)?;
+                        Ok(true)
+                    })
                 },
             )
             .await;
@@ -700,9 +748,19 @@ impl DsqlAdmin {
 
 impl Store for DsqlStore {
     async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
-        let table = self.table.clone();
-        self.with_conn(None, async |c| Self::read_on(c, &table, key).await)
-            .await?
+        let (table, key) = (self.table.clone(), key.to_string());
+        let limit = self.request_timeout;
+        let r = self
+            .conn
+            .with_conn(None, Some(limit), move |c: &mut PgConn| {
+                Box::pin(async move { Self::read_on(c, &table, &key).await })
+            })
+            .await?;
+        r.unwrap_or_else(|| {
+            Err(StoreError::Transient(format!(
+                "no answer within the request timeout {limit:?}"
+            )))
+        })
     }
 
     async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
@@ -718,8 +776,12 @@ impl Store for DsqlStore {
             r.writer as i64,
             new.lease_ms as i64,
         ];
+        let key = key.to_string();
+        let limit = self.request_timeout;
         let res = self
-            .with_conn(None, async |c| {
+            .conn
+            .with_conn(None, Some(limit), move |c: &mut PgConn| Box::pin(async move {
+                let key = key.as_str();
                 let applied = match expect {
                     None => {
                         let sql = format!(
@@ -771,10 +833,14 @@ impl Store for DsqlStore {
                     _ => None,
                 };
                 settle_cas(expect, write, read, &why)
-            })
+            }))
             .await;
         match res {
-            Ok(o) => o,
+            Ok(Some(o)) => o,
+            // Sent, and no answer in time: it may have been applied.
+            Ok(None) => {
+                CasOutcome::Unknown(format!("no answer within the request timeout {limit:?}"))
+            }
             // Could not connect: the write was never sent.
             Err(StoreError::Transient(m)) => CasOutcome::Unknown(m),
             Err(StoreError::Fatal(m)) => CasOutcome::Fatal(m),
@@ -963,7 +1029,7 @@ mod tests {
             fence: 1,
         };
         let stuck = tokio::time::timeout(Duration::from_secs(5), async {
-            let first = store.fenced(&guard, &[]);
+            let first = store.fenced(&guard, vec![]);
             let mut first = std::pin::pin!(first);
             // One poll: `first` now holds the connection mutex.
             std::future::poll_fn(|cx| {
@@ -972,7 +1038,7 @@ mod tests {
             })
             .await;
             // `first` stays alive and unpolled while we wait for the mutex.
-            store.fenced(&guard, &[]).await
+            store.fenced(&guard, vec![]).await
         })
         .await;
         let second = stuck.expect("second fenced call never returned");
@@ -1250,7 +1316,7 @@ mod faults {
                         match op {
                             "cas" => drop(s.cas("k", Some(7), heartbeat()).await),
                             "read" => drop(s.read("k").await),
-                            _ => drop(s.fenced(&guard, &[]).await),
+                            _ => drop(s.fenced(&guard, vec![]).await),
                         }
                     };
                     advance(std::pin::pin!(fut), k).await.is_some()
@@ -1265,7 +1331,7 @@ mod faults {
                     .await
                     .unwrap_or_else(|_| panic!("{ctx}: the next read hung"));
                 assert!(matches!(read, Ok(Some(_))), "{ctx}: next read {read:?}");
-                let next = tokio::time::timeout(Duration::from_secs(5), s.fenced(&guard, &[]))
+                let next = tokio::time::timeout(Duration::from_secs(5), s.fenced(&guard, vec![]))
                     .await
                     .unwrap_or_else(|_| panic!("{ctx}: the next fenced call hung"));
                 assert_eq!(next, FencedOutcome::Applied, "{ctx}");
@@ -1462,7 +1528,11 @@ mod faults {
         let out = s
             .fenced(
                 &guard(),
-                &[("INSERT INTO resource (id, v) VALUES ($1, $2)", &[&"r", &v])],
+                vec![
+                    Statement::new("INSERT INTO resource (id, v) VALUES ($1, $2)")
+                        .bind("r")
+                        .bind(v),
+                ],
             )
             .await;
         (out, log)
@@ -1600,7 +1670,8 @@ mod faults {
             fence: 3,
         };
         let st = s.clone();
-        let fenced = tokio::spawn(async move { st.fenced(&guard, &[(APP, &[])]).await });
+        let fenced =
+            tokio::spawn(async move { st.fenced(&guard, vec![Statement::new(APP)]).await });
         tokio::time::sleep(Duration::from_secs(7)).await;
         // A request on the store, given the default `rpc_timeout`.
         let read = tokio::time::timeout(Duration::from_secs(2), s.read("k")).await;
@@ -1741,7 +1812,7 @@ mod faults {
         // Silent from the start of the transaction: nothing can commit.
         let (s, dark) = black_hole(|_| true).await;
         dark.store(true, SeqCst);
-        let out = within("fenced", Duration::from_secs(7), s.fenced(&guard, &[])).await;
+        let out = within("fenced", Duration::from_secs(7), s.fenced(&guard, vec![])).await;
         assert!(
             matches!(out, FencedOutcome::Retry(_)),
             "silent before COMMIT: {out:?}"
@@ -1749,7 +1820,7 @@ mod faults {
         // Silent only at COMMIT: it may have committed.
         let (s, dark) = black_hole(|sql| sql.starts_with("COMMIT")).await;
         dark.store(true, SeqCst);
-        let out = within("fenced", Duration::from_secs(7), s.fenced(&guard, &[])).await;
+        let out = within("fenced", Duration::from_secs(7), s.fenced(&guard, vec![])).await;
         assert!(
             matches!(out, FencedOutcome::Unknown(_)),
             "silent at COMMIT: {out:?}"
@@ -1759,7 +1830,7 @@ mod faults {
         let out = within(
             "fenced after",
             Duration::from_secs(7),
-            s.fenced(&guard, &[]),
+            s.fenced(&guard, vec![]),
         )
         .await;
         assert_eq!(out, FencedOutcome::Applied);
@@ -1813,7 +1884,7 @@ mod faults {
         // The default limits: each call returns at the 5 s fenced timeout.
         let mut open_after = vec![];
         for _ in 0..2 {
-            let out = s.fenced(&guard(), &[]).await;
+            let out = s.fenced(&guard(), vec![]).await;
             assert!(matches!(out, FencedOutcome::Retry(_)), "{out:?}");
             tokio::time::sleep(Duration::from_millis(200)).await;
             open_after.push(open.load(SeqCst));
@@ -1857,7 +1928,7 @@ mod faults {
             .unwrap()
             .with_fenced_wait(Duration::from_secs(1));
         let start = tokio::time::Instant::now();
-        let out = tokio::time::timeout(Duration::from_secs(15), s.fenced(&guard(), &[])).await;
+        let out = tokio::time::timeout(Duration::from_secs(15), s.fenced(&guard(), vec![])).await;
         assert!(
             matches!(out, Ok(FencedOutcome::Retry(_))),
             "{out:?} after {:?}",
@@ -1866,5 +1937,91 @@ mod faults {
         // The slot is free again: the next call does not wait behind it.
         let out = tokio::time::timeout(Duration::from_secs(15), s.read("k")).await;
         assert!(matches!(out, Ok(Err(_))), "{out:?}");
+    }
+
+    /// Issue #12. An `acquire` polled once and then kept without polling
+    /// does not hold the store's connection, so the client's lease on
+    /// another key is still renewed. (Reproducer from the issue.)
+    #[tokio::test]
+    async fn an_unpolled_acquire_does_not_cost_another_keys_lease() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let ms = Duration::from_millis;
+        // Writes succeed. The first read finds "b" free; later reads find
+        // "a" held by client 2.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (s, _) = store(move |sql: &str, describe: bool| {
+            if !sql.starts_with("SELECT") {
+                return Answer::Count(1);
+            }
+            if describe {
+                reads.fetch_add(1, SeqCst);
+            }
+            match reads.load(SeqCst) {
+                1 => Answer::Rows(vec![]),
+                _ => row(stored(2, 1, 1, false)),
+            }
+        })
+        .await;
+        let cfg = crate::Config {
+            lease: ms(3000),
+            max_clock_rate_error_ppm: 0,
+            max_pause: ms(0),
+            heartbeat_period: ms(500),
+            rpc_timeout: ms(500),
+            retry_backoff: ms(1),
+        };
+        let client = crate::LockClient::with_owner(s, cfg, ME).unwrap();
+        let lease = client
+            .acquire("b", ms(1000))
+            .await
+            .unwrap()
+            .expect("b is free");
+        let mut a = Box::pin(client.acquire("a", ms(1000)));
+        std::future::poll_fn(|cx| {
+            let _ = a.as_mut().poll(cx); // poll once, then keep it alive
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::sleep(ms(5000)).await;
+        assert!(
+            lease.is_valid(),
+            "the lease on b expired: {:?}",
+            lease.status()
+        );
+        drop(a);
+    }
+
+    /// Issue #19. A `fenced` call that queued for the connection and was
+    /// then kept without polling does not hold it once it is handed over:
+    /// its own task runs, within its limits, and the client's lease on
+    /// another key is still renewed. (Reproducer from the issue.)
+    #[tokio::test]
+    async fn a_queued_fenced_left_unpolled_does_not_cost_another_keys_lease() {
+        use std::future::Future;
+        let ms = Duration::from_millis;
+        let (s, _) = store(by_kind(Answer::Count(1), Answer::Rows(vec![]))).await;
+        let s = s.with_fenced_wait(ms(500)).with_fenced_timeout(ms(500));
+        let client = crate::LockClient::with_owner(s, black_hole_cfg(), ME).unwrap();
+        let lease = client.acquire("b", ms(1000)).await.unwrap().unwrap();
+        // A read takes the connection; `fenced` is polled once while the
+        // read has it, so it queues, and is then kept alive, not polled.
+        let (s, g) = (client.store(), guard());
+        let mut read = Box::pin(s.read("x"));
+        let mut fenced = Box::pin(s.fenced(&g, vec![]));
+        std::future::poll_fn(|cx| {
+            let _ = read.as_mut().poll(cx);
+            let _ = fenced.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(read.await, Ok(None));
+        tokio::time::sleep(ms(6000)).await;
+        assert_eq!(
+            lease.status(),
+            crate::LeaseStatus::Held,
+            "lease on b (4 s) after 6 s"
+        );
+        drop(fenced);
     }
 }

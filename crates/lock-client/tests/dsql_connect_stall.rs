@@ -44,7 +44,7 @@ async fn a_connect_that_stalls_after_tcp_is_given_up() {
         owner: 1,
         fence: 1,
     };
-    let r = tokio::time::timeout(Duration::from_secs(20), store.fenced(&guard, &[])).await;
+    let r = tokio::time::timeout(Duration::from_secs(20), store.fenced(&guard, vec![])).await;
     assert_eq!(accepted.load(SeqCst), 1, "connections the server accepted");
     assert!(
         matches!(r, Ok(FencedOutcome::Retry(_))),

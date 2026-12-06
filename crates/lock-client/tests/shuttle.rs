@@ -588,27 +588,32 @@ fn the_connection_slot_under_concurrent_and_cancelled_requests() {
                 let requests = rng.gen_range(1..4);
                 tasks.push(spawn(async move {
                     for _ in 0..requests {
+                        let (busy, abandoned_) = (busy.clone(), abandoned.clone());
                         let req = slot.with_conn(
                             bounded.then_some(Duration::from_millis(300)),
-                            async |c: &mut FakeConn| {
-                                let n = busy.fetch_add(1, Ordering::SeqCst);
-                                let mut use_ = InUse {
-                                    id: c.id,
-                                    busy: &busy,
-                                    abandoned: &abandoned,
-                                    done: false,
-                                };
-                                assert_eq!(n, 0, "two requests on one connection");
-                                assert!(
-                                    !abandoned.lock().unwrap().contains(&c.id),
-                                    "connection {} reused after its request was dropped",
-                                    c.id
-                                );
-                                yields(0, 4).await;
-                                if shuttle::rand::thread_rng().gen_range(0..6) == 0 {
-                                    c.closed.store(true, Ordering::SeqCst);
-                                }
-                                use_.done = true;
+                            None,
+                            move |c: &mut FakeConn| {
+                                Box::pin(async move {
+                                    let abandoned = abandoned_;
+                                    let n = busy.fetch_add(1, Ordering::SeqCst);
+                                    let mut use_ = InUse {
+                                        id: c.id,
+                                        busy: &busy,
+                                        abandoned: &abandoned,
+                                        done: false,
+                                    };
+                                    assert_eq!(n, 0, "two requests on one connection");
+                                    assert!(
+                                        !abandoned.lock().unwrap().contains(&c.id),
+                                        "connection {} reused after its request was dropped",
+                                        c.id
+                                    );
+                                    yields(0, 4).await;
+                                    if shuttle::rand::thread_rng().gen_range(0..6) == 0 {
+                                        c.closed.store(true, Ordering::SeqCst);
+                                    }
+                                    use_.done = true;
+                                })
                             },
                         );
                         let out = if cancels {
@@ -645,6 +650,14 @@ fn the_connection_slot_under_concurrent_and_cancelled_requests() {
             }
             for t in tasks {
                 t.await.unwrap();
+            }
+            // A dropped request's task is aborted, which takes effect at its
+            // next await: give those tasks their turn.
+            for _ in 0..1000 {
+                if slot.is_free() {
+                    break;
+                }
+                yield_now().await;
             }
             assert!(
                 slot.is_free(),

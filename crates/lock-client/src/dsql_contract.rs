@@ -296,7 +296,7 @@ async fn every_fenced_outcome_keeps_its_promise() {
                                 }
                             })
                             .await;
-                            let out = s.fenced(&guard, &[(user_sql, &[])]).await;
+                            let out = s.fenced(&guard, vec![Statement::new(user_sql)]).await;
                             let committed = model.lock().unwrap().committed;
                             let ctx = format!(
                                 "lock held {lock_held}, BEGIN {begin:?}, lock row {lock:?}, \
