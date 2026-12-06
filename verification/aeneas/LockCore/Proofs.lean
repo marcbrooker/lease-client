@@ -1095,4 +1095,43 @@ example : ¬ ReleaseOk { lease := 100#u64, hold := 80#u64, poll := 100#u64 }
     (.Renewing 3#u64 3#u64 0#u64 ⟨11#u64, 50#u64⟩ none false, .Nothing) := by
   simp [ReleaseOk, State.releasePending, State.heartbeatOut]
 
+/-! ### Release only when asked -/
+
+/-- No release is pending, none is under way, and no write releases the
+record. -/
+def NoRelease (res : State × Command) : Prop :=
+  res.1.releasePending = false ∧ res.1 ≠ .Releasing ∧
+  ∀ e r, res.2 = .Cas e r → r.released = false
+
+/-- The core releases only when asked (issue #18): from a state that holds
+the lock with no release pending, a step on any event other than `Release`
+leaves no release pending, does not enter `Releasing`, and sends no release
+write. With `ReleaseOk`, a release write is sent only after a `Release`. -/
+theorem step_release_asked (cfg : Config) (me : Std.U64) (s : State) (ev : Event)
+    (now nonce : Std.U64) (hs : s.leaseStart?.isSome = true)
+    (hr : s.releasePending = false) (hev : ev ≠ .Release) :
+    step cfg me s ev now nonce ⦃ res => NoRelease res ⦄ := by
+  cases s <;> simp only [State.leaseStart?, Option.isSome] at hs <;>
+    simp only [State.releasePending] at hr <;> (try contradiction) <;> (try subst hr) <;>
+    cases ev <;> (try contradiction) <;>
+    simp only [step, step_holder, held, abandon, session_write]
+  all_goals
+    repeat' (first
+      | (simp [NoRelease, State.releasePending]; done)
+      | exact succ_le_max ‹_›
+      | progress with is_valid_spec as ⟨_, _⟩
+      | progress as ⟨_, _⟩
+      | split)
+
+/-- `fence`, which `Lease::guard` reads, names the session's fence while
+the lock is held, and nothing otherwise (issue #18). -/
+theorem fence_spec (s : State) :
+    fence s ⦃ r => r = (match s with
+      | .Holding f _ _ _ => some f
+      | .Renewing f _ _ _ _ _ => some f
+      | .RenewResolving f _ _ _ _ _ => some f
+      | _ => none) ⦄ := by
+  unfold fence
+  cases s <;> simp
+
 end LockCore

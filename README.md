@@ -554,6 +554,13 @@ Separately:
   write is the release itself. Three `example`s check that the property
   rejects the core's old behaviour: dropping the `Release`, and reading after
   the lease ran out, with and without a release pending.
+- **The core releases only when asked** (`step_release_asked`, issue
+  #18). From a state that holds the lock with no release pending, a step
+  on any event but `Release` leaves no release pending, does not enter
+  `Releasing`, and sends no write that releases the record.
+- **The guard names the session** (`fence_spec`). `fence`, which
+  `Lease::guard` reads, is the session's fence while the lock is held and
+  `None` otherwise.
 
 - **Waiter rule (P7, waiter side).** A waiter writes only when the lock is
   free, or when the version it saw has been unchanged for a full lease,
@@ -699,6 +706,9 @@ to fail:
 | `settle-ignores-retries` | report "not applied" after a retry (issue #2) | `settle_spec` |
 | `cas-fatal-if-uncertain` | report `Fatal` for a write that may have landed when its read-back fails | `cas_outcome_spec` |
 | `cas-conflict-if-condition-holds` | report `Conflict` when the record read back satisfies the condition | `cas_outcome_spec` |
+| `heartbeat-marks-release` | a heartbeat marks a release as pending, so the core releases unasked (issue #18) | `step_release_asked` |
+| `guard-carries-version` | `fence()` of a holder returns the record's version | `fence_spec` |
+| `guard-none-while-resolving` | `fence()` is `None` while a heartbeat is resolved | `fence_spec` |
 | `heartbeat-wrong-fence` | send a heartbeat with another session's fence (Veil model) | `owner_only`, model check 1 |
 
 **Every field of what the core sends is pinned.** Issue #4 showed that a
@@ -709,8 +719,8 @@ and `owner`, `fence`, `version`, `released` and `writer` of the record, at
 the acquire, the heartbeat and the release), and for the fence of each
 `Acquired`: 20 `field-*` mutants, each changing only that one field. Each
 must fail a named proof: the Aeneas specs (`decide_spec`, `step_holding`,
-`release_held_spec`, `step_writing`) for most, the refinement
-(`decide_sim`, `step_holding_sim`) for `released`. The script refuses to
+`release_held_spec`, `step_writing`) for most, `step_release_asked` for a
+heartbeat's `released`, and the refinement (`decide_sim`) for an acquire's. The script refuses to
 run if `Record` gains a field the matrix does not cover.
 
 **Fencing at every size, along every run** (`verification/refinement`,

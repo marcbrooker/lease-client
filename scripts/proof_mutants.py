@@ -110,8 +110,8 @@ FIELD_MATRIX = [
      ["decide_spec"]),
 ]
 for _site, _block, _rel, _thm, _rel_thm in (
-    ("heartbeat", HEARTBEAT, "false", "step_holding", "step_holding_sim"),
-    ("release", RELEASE, "true", "release_held_spec", "release_held_spec"),
+    ("heartbeat", HEARTBEAT, "false", "step_holding", ["step_release_asked", "step_holding_sim"]),
+    ("release", RELEASE, "true", "release_held_spec", ["release_held_spec"]),
 ):
     _args = f"(me, fence, version + 1, {_rel}, nonce)"
     FIELD_MATRIX += [
@@ -123,7 +123,7 @@ for _site, _block, _rel, _thm, _rel_thm in (
         (_site, "version", *_session(_block, _args, f"(me, fence, version, {_rel}, nonce)"), [_thm]),
         (_site, "released",
          *_session(_block, _args, f"(me, fence, version + 1, {'false' if _rel == 'true' else 'true'}, nonce)"),
-         [_rel_thm]),
+         _rel_thm),
         (_site, "writer", *_session(_block, _args, f"(me, fence, version + 1, {_rel}, nonce ^ 1)"),
          [_thm]),
     ]
@@ -285,6 +285,30 @@ MUTANTS = [
         "                if condition_holds(expect, cur) {",
         "                if !condition_holds(expect, cur) {",
         ["cas_outcome_spec"],
+    ),
+    Mutant(
+        "heartbeat-marks-release",
+        "a heartbeat marks a release as pending, so the core releases unasked (issue #18)",
+        "aeneas", CORE,
+        "                            release: false,\n",
+        "                            release: true,\n",
+        ["step_release_asked"],
+    ),
+    Mutant(
+        "guard-carries-version",
+        "fence() of a holder returns the record's version (issue #18)",
+        "aeneas", CORE,
+        "        State::Holding { fence, .. } => Some(fence),\n",
+        "        State::Holding { version, .. } => Some(version),\n",
+        ["fence_spec"],
+    ),
+    Mutant(
+        "guard-none-while-resolving",
+        "fence() is None while a heartbeat is resolved (issue #18)",
+        "aeneas", CORE,
+        "        State::RenewResolving { fence, .. } => Some(fence),\n",
+        "        State::RenewResolving { .. } => None,\n",
+        ["fence_spec"],
     ),
     *FIELD_MUTANTS,
     Mutant(

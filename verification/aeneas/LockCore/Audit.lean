@@ -9,6 +9,8 @@ import LockCore.Takeover
 
 #print axioms LockCore.step_spec
 #print axioms LockCore.step_release_spec
+#print axioms LockCore.step_release_asked
+#print axioms LockCore.fence_spec
 #print axioms LockCore.step_sleep_polls
 #print axioms LockCore.waiting_wake_polls
 #print axioms LockCore.Takeover.takeover_step
