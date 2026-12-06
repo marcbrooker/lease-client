@@ -1048,11 +1048,25 @@ impl Lease {
     /// runtime was shut down, or it was aborted), the lease is no longer
     /// renewed, so this is `Failed` and not a stale `Held`.
     pub fn status(&self) -> LeaseStatus {
+        // Whether the task has finished is read first: it sends its final
+        // status before it finishes, so a status read after that is final.
+        // Read the other way round, a session that just ended `Lost` could
+        // be reported `Failed` (issue #24).
+        let finished = self.task.is_finished();
         let s = self.status.borrow().clone();
-        if s == LeaseStatus::Held && self.task.is_finished() {
+        if s == LeaseStatus::Held && finished {
             return LeaseStatus::Failed("the lease's renewal task stopped".into());
         }
         s
+    }
+
+    /// Once the holder task has dropped its channels it is ending: wait for
+    /// it to finish, so `status` no longer says `Held` (issue #24).
+    async fn task_ended(&mut self) {
+        if !self.task.is_finished() {
+            // await-audit: task: the holder task has dropped its channels, so it is ending; this waits for it to finish.
+            let _ = (&mut self.task).await;
+        }
     }
 
     /// Waits until the status changes from `Held`.
@@ -1060,6 +1074,7 @@ impl Lease {
         while *self.status.borrow_and_update() == LeaseStatus::Held {
             // await-audit: task: the watch channel is fed by the holder task, which is spawned and always polled; if it ends the sender drops and this returns Err.
             if self.status.changed().await.is_err() {
+                self.task_ended().await;
                 break;
             }
         }
@@ -1104,7 +1119,8 @@ impl Lease {
                 return result;
             }
         }
-        // The holder task had already stopped: report why.
+        // The holder task had already stopped, or is stopping: report why.
+        self.task_ended().await;
         match self.status() {
             LeaseStatus::Lost | LeaseStatus::Released => Ok(()),
             LeaseStatus::Expired => Err(Error::NotReleased(
@@ -1153,6 +1169,16 @@ fn heartbeat_out(s: State) -> bool {
 /// The holder's event loop. Every decision is the core's: the loop delivers
 /// the heartbeat timer, store responses, and release requests as events, and
 /// performs the commands it gets back.
+/// Ends the session in `Shared` when the holder task ends, normally or not.
+struct SessionOver(Arc<Shared>);
+
+impl Drop for SessionOver {
+    fn drop(&mut self) {
+        // A drop must not panic: it may run while a panic unwinds.
+        *self.0.state.lock().unwrap_or_else(|p| p.into_inner()) = State::Idle;
+    }
+}
+
 async fn holder_task<S: Store>(
     driver: Driver<S>,
     key: String,
@@ -1160,6 +1186,10 @@ async fn holder_task<S: Store>(
     mut release_rx: mpsc::Receiver<ReleaseReply>,
     status: watch::Sender<LeaseStatus>,
 ) {
+    // However this task ends (its session over, a panic in the store, an
+    // abort, its runtime shut down), the session is over: no guard or
+    // validity once it has stopped (issue #15).
+    let _over = SessionOver(shared.clone());
     let mut s = *shared.state.lock().unwrap();
     // The schedule starts at the lease start, the acquire write's send time,
     // not now: the acquire's answer (up to rpc_timeout later, or later still

@@ -41,7 +41,7 @@ MUTANTS = [
      "&& false",
      CANCEL, "a starved acquire returns a lease that is already dead"),
     ("stale-held-status", "client.rs",
-     "if s == LeaseStatus::Held && self.task.is_finished() {", "if false {",
+     "if s == LeaseStatus::Held && finished {", "if false {",
      CANCEL, "a Lease whose task stopped still says Held"),
     ("claim-drop-unwrap", "client.rs", ".unwrap_or_else(|poisoned| poisoned.into_inner())",
      ".unwrap()", LIB, "dropping a Claim panics on a poisoned set"),
