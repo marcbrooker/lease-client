@@ -319,9 +319,11 @@ a broken store into a busy loop of acquires; back off between attempts.
 
 ### What the library cannot check for you
 
-- **Owner ids are unique.** `LockClient::new` draws a random 63-bit id
-  from the operating system's generator, so workers forked without `exec`
-  still draw different ids and nonces (issue #11).
+- **Owner ids are unique** (spec A10). `LockClient::new` draws a random
+  63-bit id from the operating system's generator, so workers forked
+  without `exec` still draw different ids and nonces (spec 4.1, issue #11).
+  Build each worker's `LockClient` after `fork`: a client built before
+  carries its id into the child.
   `LockClient::with_owner` lets you choose one, and two clients with the
   same id are two sessions the protocol cannot tell apart. Avoid it outside
   tests.
@@ -491,7 +493,7 @@ finds all three.
 
 | Layer | Where | What it is |
 |---|---|---|
-| Spec | [`docs/spec.md`](docs/spec.md) | Properties P1–P10, assumptions A1–A9, the protocol |
+| Spec | [`docs/spec.md`](docs/spec.md) | Properties P1–P10, assumptions A1–A10, the protocol |
 | Protocol model | [`verification/veil/LockClient/Protocol.lean`](verification/veil/LockClient/Protocol.lean) | Veil model: clients, a linearizable store, real time, faults |
 | Decision core | [`crates/lock-core`](crates/lock-core) | Sans-IO Rust: `step(state, event, now, nonce) -> (state, command)` |
 | Core in Lean | [`verification/aeneas`](verification/aeneas) | The core, translated by Charon and Aeneas, with proofs |

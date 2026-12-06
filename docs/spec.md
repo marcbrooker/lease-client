@@ -24,7 +24,8 @@ unprovable or a known bug class open. Each difference is marked **(change)**.
   below bounds the pause.
 - **Lock sessions.** Each successful acquisition starts a new session. A
   session is identified by `(client_id, fence)`, which is unique because
-  `fence` is unique per acquisition (see 2.2).
+  `fence` is unique per acquisition (see 2.2). Client ids are unique among
+  the clients of a lock (A10); a client is one object in one process.
 - **The store.** One table in one DynamoDB region, or one Aurora DSQL
   cluster. It holds one record per lock key.
 - **The network.** Requests and responses may be delayed arbitrarily, lost, or
@@ -497,7 +498,42 @@ That check is the resource's responsibility and is outside this library.
 | A6 | `fenced` is serializable with every `cas` on the lock record. | P3 | DSQL fenced transaction that only reads the lock row (snapshot isolation write skew, see 5). |
 | A7 | Lock records are never deleted while any session or fenced resource might still use their fence. | P2, P3 | Table TTL, manual cleanup, `deleteOnRelease`. |
 | A8 | SDK retries either are disabled for `cas`, or the client resolves `Conflict` by `writer` nonce (3.1 step 5). | P5 | Default SDK retry policy with naive conflict handling. |
-| A9 | Nonces are unique per request. | P5, P6, P7 | Weak randomness; nonce reuse after restart. 64 random bits is enough. |
+| A9 | Nonces are unique per request. | P5, P6, P7 | Weak randomness; nonce reuse after restart; a forked process that inherits its parent's generator state (4.1). 63 random bits is enough. |
+| A10 | Client ids are unique among the clients of a lock, and each client lives in one process. | P1, P4, P5 | `with_owner` given the same id twice; a `LockClient` built before `fork` and used on both sides; a forked process that inherits its parent's generator state (4.1). Two clients with one id are one session to the protocol: with A9 broken too, both hold the lock. |
+
+### 4.1 Fork safety (A9, A10)
+
+A process may `fork` without `exec`: a pre-fork worker model does, and so
+may a host process that embeds the library. A child gets a copy of its
+parent's memory, so anything random it draws from state in that memory
+repeats what the parent, or a sibling, draws (issue #11). The client meets
+A9 and A10 across `fork` like this:
+
+- **Every owner id and nonce is drawn from the operating system's generator**
+  (`random_id`, through `getrandom`) at the moment it is needed. The client
+  keeps no generator state of its own, so a child shares nothing with its
+  parent or siblings. `rand`'s thread generator is not used: `fork` copies it
+  and does not reseed it. (`with_nonce_seed`, which draws nonces from a
+  seeded generator, is a simulation test hook, absent from production
+  builds.)
+- **A `LockClient` and its `Lease`s belong to the process that built them.**
+  A client built before `fork` carries its owner id into the child, and so
+  breaks A10 if both sides use it. Build clients after `fork`, in each
+  worker. (A `Lease`'s renewal task runs on the parent's runtime and does not
+  survive `fork` in the child.)
+
+What is trusted: that the OS generator gives a child draws independent of
+its parent's. On Linux, macOS, Windows and the BSDs `getrandom` reads the
+kernel's generator, which `fork` does not copy. A VM restored twice from one
+snapshot is outside this: it relies on the guest kernel reseeding on
+restore.
+
+How it is checked: tested, not proved (T). `crates/lock-sim/examples/fork.rs`
+(Unix; `cargo run -p lock-sim --example fork`, about 12 s) forks two workers
+after the parent has drawn from the generator. Each builds a client and
+takes one lock through a store both can reach. The test fails if both are
+in the critical section at once; before the fix both took fence 1 under one
+owner id and held together.
 
 ## 5. Backend notes
 
@@ -532,6 +568,8 @@ The proofs do not cover, and the system trusts:
 - The DynamoDB and DSQL services implementing the semantics in 1.3.
 - The AWS SDK and its retry configuration (A8), the HTTP stack, and TLS.
 - The tokio runtime and the OS monotonic clock (A1).
+- The OS random generator, for unique owner ids and nonces across `fork`
+  (A9, A10, 4.1).
 - The thin adapters that map SDK calls and errors to the abstract interface.
   These are covered by tests (T), not proofs.
 - Charon, Aeneas, the Rust compiler, the Lean kernel and Veil, including
