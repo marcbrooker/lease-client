@@ -161,6 +161,10 @@ if [[ $quick == 1 ]]; then
   step "clippy, default features" cargo clippy -q --workspace --all-targets -- -D warnings
   step "clippy, all features" cargo clippy -q --workspace --all-features --all-targets -- -D warnings
   step "tests (unit, driver, cancellation, codec, simulation)" cargo test -q --workspace --all-features
+  # Spec 4.1: forked workers draw their own ids, nonces and request tokens
+  # (issues #11, #34). Unix only.
+  step "fork examples" bash -c 'cargo run -q -p lock-sim --example fork &&
+    cargo run -q -p lock-sim --example fork_tokens --features lock-client/dynamodb'
   step "await audit" python3 scripts/audit-awaits.py
   step "script self-tests" bash -c \
     'python3 scripts/audit-awaits.py --self-test && python3 scripts/veil_expect_test.py -q && python3 scripts/check_veil_wrapper_test.py'

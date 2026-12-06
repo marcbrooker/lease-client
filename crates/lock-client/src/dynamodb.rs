@@ -38,7 +38,7 @@ use aws_sdk_dynamodb::Client;
 
 use crate::codec::{self, Raw};
 use crate::store::{settle_cas, CasOutcome, FencedOutcome, Store, StoreError, StoredRecord};
-use crate::FenceGuard;
+use crate::{random_id, FenceGuard};
 use lock_core::WriteAnswer;
 
 /// Counts the attempts the SDK makes for one request, retries included.
@@ -95,6 +95,8 @@ const FATAL_CODES: &[&str] = &[
     "AccessDeniedException",
     "UnrecognizedClientException",
     "MissingAuthenticationTokenException",
+    // A wrong secret key: every attempt is refused alike (issue #31).
+    "InvalidSignatureException",
 ];
 
 fn to_raw(v: &AttributeValue) -> Raw {
@@ -240,6 +242,12 @@ impl DynamoStore {
             .client
             .transact_write_items()
             .set_transact_items(Some(all))
+            // Our own token, from the OS generator. The SDK's draws from a
+            // generator that `fork` copies, so forked workers sent the same
+            // tokens, and DynamoDB refused or deduplicated every call but
+            // the first to use each one (issue #34). The SDK's retries of
+            // this call still share it.
+            .client_request_token(format!("{:016x}{:016x}", random_id(), random_id()))
             .customize()
             .interceptor(attempts.clone())
             .send();

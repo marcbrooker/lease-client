@@ -838,6 +838,7 @@ name = "distributed-lock-client"
 version = "0.1.0"
 dependencies = [
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-dsql",
  "aws-sdk-dynamodb",
  "distributed-lock-core",

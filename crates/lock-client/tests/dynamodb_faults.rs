@@ -244,6 +244,8 @@ async fn a_missing_table_or_a_bad_request_is_fatal() {
         "ResourceNotFoundException",
         "ValidationException",
         "AccessDeniedException",
+        // A wrong secret key (issue #31).
+        "InvalidSignatureException",
     ] {
         let port = fake_dynamodb(handler(move |_, _| Reply::Err(400, kind, json!({})))).await;
         let s = store(port, 3);

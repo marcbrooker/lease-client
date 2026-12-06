@@ -37,9 +37,17 @@ use crate::store::{settle_cas, CasOutcome, FencedOutcome, Store, StoreError, Sto
 use crate::FenceGuard;
 use lock_core::WriteAnswer;
 
-/// The limit on one connect, from the TCP connect to the end of
-/// authentication.
+/// The limit on one connect, from fetching the credentials that sign the
+/// login token to the end of authentication.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The limit on the TCP connect to one of the endpoint's addresses.
+/// tokio-postgres tries the addresses in turn, each with this limit, so it
+/// must leave time inside `CONNECT_TIMEOUT` to reach the next one: an
+/// endpoint has IPv4 and IPv6 addresses, and one may drop packets (issue
+/// #32). An address that accepts and then stays silent still takes the
+/// whole `CONNECT_TIMEOUT`.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A lock store on one DSQL table, connected as a custom database role.
 pub struct DsqlStore {
@@ -49,16 +57,74 @@ pub struct DsqlStore {
     role: String,
     table: String,
     /// The one connection, and the IAM-and-TLS connect that replaces it.
-    conn: ConnSlot<Client>,
+    conn: ConnSlot<PgConn>,
     /// How long `fenced` waits for the connection before giving up.
     fenced_wait: Duration,
     /// How long `fenced`'s transaction may hold the connection.
     fenced_timeout: Duration,
 }
 
-impl Conn for Client {
+/// A connection: the client and the task that drives its socket.
+/// Dropping it aborts the task, which closes the socket. Dropping only the
+/// `Client` would leave the socket open until the server answered what was
+/// sent on it, so every request that timed out on a silent server left one
+/// more connection open (issue #17).
+pub(crate) struct PgConn {
+    client: Client,
+    task: AbortOnDrop,
+}
+
+/// Aborts the socket task when dropped, unless detached.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            t.abort();
+        }
+    }
+}
+
+impl PgConn {
+    /// Wraps `client`, spawning `conn`, the future that drives its socket.
+    pub(crate) fn spawn<F>(client: Client, conn: F) -> PgConn
+    where
+        F: std::future::Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+    {
+        let task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        PgConn {
+            client,
+            task: AbortOnDrop(Some(task)),
+        }
+    }
+
+    /// The client alone, its socket task left running (for a connection
+    /// that is not in the store's slot).
+    fn detach(self) -> Client {
+        let PgConn { client, mut task } = self;
+        task.0 = None;
+        client
+    }
+}
+
+impl std::ops::Deref for PgConn {
+    type Target = Client;
+    fn deref(&self) -> &Client {
+        &self.client
+    }
+}
+
+impl std::ops::DerefMut for PgConn {
+    fn deref_mut(&mut self) -> &mut Client {
+        &mut self.client
+    }
+}
+
+impl Conn for PgConn {
     fn is_closed(&self) -> bool {
-        Client::is_closed(self)
+        self.client.is_closed()
     }
 }
 
@@ -122,12 +188,39 @@ fn valid_iam_arn(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b":/_+=,.@-".contains(&c))
 }
 
+/// Opens a connection, within `CONNECT_TIMEOUT` from first to last: the
+/// credentials fetch that signs the login token, the TCP connect, TLS,
+/// startup and authentication. Each can stall: a credentials endpoint that
+/// takes the request and never answers (issue #33), or a peer that accepts
+/// the connection and then stays silent (issue #3). Unbounded, a stall
+/// would hold the slot in `Connecting` and block every request on the
+/// store. A timeout is `Transient`, so the slot empties and the reconnect
+/// hold-off applies.
 async fn connect(
     sdk: &SdkConfig,
     endpoint: &str,
     region: &str,
     login: Login<'_>,
-) -> Result<Client, StoreError> {
+) -> Result<PgConn, StoreError> {
+    match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_unbounded(sdk, endpoint, region, login),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(StoreError::Transient(format!(
+            "connect did not finish within {CONNECT_TIMEOUT:?}"
+        ))),
+    }
+}
+
+async fn connect_unbounded(
+    sdk: &SdkConfig,
+    endpoint: &str,
+    region: &str,
+    login: Login<'_>,
+) -> Result<PgConn, StoreError> {
     let signer = AuthTokenGenerator::new(
         TokenConfig::builder()
             .hostname(endpoint)
@@ -147,12 +240,11 @@ async fn connect(
         .dbname("postgres")
         .password(token.as_str())
         .ssl_mode(tokio_postgres::config::SslMode::Require)
-        // Bounds the TCP connect only; `CONNECT_TIMEOUT` below bounds the
-        // whole connect.
-        .connect_timeout(CONNECT_TIMEOUT)
-        // A peer that vanished is noticed in about 10 s, not after minutes
-        // of TCP retransmission. (A request the caller times out discards
-        // the connection at once; see `with_conn`.)
+        // The TCP connect to each address; `connect` bounds the whole.
+        .connect_timeout(ADDRESS_TIMEOUT)
+        // An idle peer that vanished is noticed in about 10 s, not after
+        // minutes of TCP retransmission. (A request the caller times out
+        // discards and closes the connection at once; see `with_conn`.)
         .keepalives(true)
         .keepalives_idle(Duration::from_secs(5))
         .keepalives_interval(Duration::from_secs(2))
@@ -167,25 +259,11 @@ async fn connect(
     .with_root_certificates(roots)
     .with_no_client_auth();
     let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
-    // tokio-postgres's `connect_timeout` covers only the TCP connect, not
-    // the SSLRequest reply, TLS, startup or authentication. A peer that
-    // accepts the connection and then stays silent (and answers keepalives)
-    // would hold the slot in `Connecting` forever, blocking every request
-    // on the store (issue #3). A timeout here is `Transient`, so the slot
-    // empties and the reconnect hold-off applies.
-    let (client, conn) = match tokio::time::timeout(CONNECT_TIMEOUT, cfg.connect(tls)).await {
-        Ok(r) => r.map_err(|e| match e.code() {
-            Some(code) => startup_failure(code, describe(&e)),
-            None => StoreError::Transient(e.to_string()),
-        })?,
-        Err(_) => {
-            return Err(StoreError::Transient(format!(
-                "connect did not finish within {CONNECT_TIMEOUT:?}"
-            )))
-        }
-    };
-    tokio::spawn(conn);
-    Ok(client)
+    let (client, conn) = cfg.connect(tls).await.map_err(|e| match e.code() {
+        Some(code) => startup_failure(code, describe(&e)),
+        None => StoreError::Transient(e.to_string()),
+    })?;
+    Ok(PgConn::spawn(client, conn))
 }
 
 /// A SQLSTATE the server sent while refusing a new connection. A refused
@@ -212,6 +290,8 @@ fn classify(e: &tokio_postgres::Error) -> Failure {
         Some(c) if *c == SqlState::T_R_SERIALIZATION_FAILURE => Failure::NotApplied(m),
         Some(c)
             if *c == SqlState::UNDEFINED_TABLE
+                // A lock table without a column the client needs (issue #31).
+                || *c == SqlState::UNDEFINED_COLUMN
                 || *c == SqlState::INSUFFICIENT_PRIVILEGE
                 || *c == SqlState::SYNTAX_ERROR
                 || *c == SqlState::INVALID_PASSWORD =>
@@ -307,7 +387,7 @@ impl DsqlStore {
     }
 
     #[cfg(distributed_lock_test_hooks)]
-    async fn connect(&self) -> Result<Client, StoreError> {
+    async fn connect(&self) -> Result<PgConn, StoreError> {
         connect(
             &self.sdk,
             &self.endpoint,
@@ -323,7 +403,7 @@ impl DsqlStore {
     async fn with_conn<T>(
         &self,
         wait: Option<Duration>,
-        f: impl AsyncFnOnce(&mut Client) -> T,
+        f: impl AsyncFnOnce(&mut PgConn) -> T,
     ) -> Result<T, StoreError> {
         self.conn.with_conn(wait, f).await
     }
@@ -446,7 +526,7 @@ impl DsqlStore {
     /// `distributed_lock_test_hooks` cfg.
     #[cfg(distributed_lock_test_hooks)]
     pub async fn connect_for_tests(&self) -> Result<Client, StoreError> {
-        self.connect().await
+        self.connect().await.map(PgConn::detach)
     }
 
     #[cfg(distributed_lock_test_hooks)]
@@ -538,7 +618,7 @@ impl DsqlAdmin {
         region: &str,
     ) -> Result<DsqlAdmin, StoreError> {
         Ok(DsqlAdmin {
-            client: connect(sdk, endpoint, region, Login::Admin).await?,
+            client: connect(sdk, endpoint, region, Login::Admin).await?.detach(),
         })
     }
 
@@ -817,7 +897,7 @@ mod tests {
             .dbname("postgres")
             .ssl_mode(tokio_postgres::config::SslMode::Disable);
         let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
-        tokio::spawn(conn);
+        let client = PgConn::spawn(client, conn);
         store.conn.install(client).await;
 
         // The driver bounds every request with rpc_timeout.
@@ -874,7 +954,7 @@ mod tests {
             .dbname("postgres")
             .ssl_mode(tokio_postgres::config::SslMode::Disable);
         let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
-        tokio::spawn(conn);
+        let client = PgConn::spawn(client, conn);
         store.conn.install(client).await;
 
         let guard = FenceGuard {
@@ -976,7 +1056,7 @@ mod faults {
             .dbname("postgres")
             .ssl_mode(tokio_postgres::config::SslMode::Disable);
         let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
-        tokio::spawn(conn);
+        let client = PgConn::spawn(client, conn);
         s.conn.install(client).await;
         (s, log)
     }
@@ -1082,7 +1162,8 @@ mod faults {
 
     #[tokio::test]
     async fn a_missing_table_or_missing_privilege_is_fatal() {
-        for code in ["42P01", "42501"] {
+        // 42703: a lock table without a column the client needs (issue #31).
+        for code in ["42P01", "42501", "42703"] {
             let (s, _) = store(by_kind(Answer::Error(code), Answer::Error(code))).await;
             assert!(
                 matches!(s.cas("k", Some(7), heartbeat()).await, CasOutcome::Fatal(_)),
@@ -1117,7 +1198,7 @@ mod faults {
                 .connect(tokio_postgres::NoTls)
                 .await
                 .map_err(|e| StoreError::Transient(e.to_string()))?;
-            tokio::spawn(conn);
+            let client = PgConn::spawn(client, conn);
             Ok(client)
         };
         s.conn.set_connector(Arc::new(move || Box::pin(connect())));
@@ -1230,7 +1311,7 @@ mod faults {
                     .connect(tokio_postgres::NoTls)
                     .await
                     .map_err(|e| StoreError::Transient(e.to_string()))?;
-                tokio::spawn(conn);
+                let client = PgConn::spawn(client, conn);
                 Ok(client)
             })
         }));
@@ -1504,7 +1585,7 @@ mod faults {
                 .connect(tokio_postgres::NoTls)
                 .await
                 .map_err(|e| StoreError::Transient(e.to_string()))?;
-            tokio::spawn(conn);
+            let client = PgConn::spawn(client, conn);
             Ok(client)
         };
         // The store's connection goes through the relay. A reconnect would
@@ -1571,7 +1652,7 @@ mod faults {
                     .connect(tokio_postgres::NoTls)
                     .await
                     .map_err(|e| StoreError::Transient(e.to_string()))?;
-                tokio::spawn(conn);
+                let client = PgConn::spawn(client, conn);
                 Ok(client)
             })
         }));
@@ -1682,5 +1763,108 @@ mod faults {
         )
         .await;
         assert_eq!(out, FencedOutcome::Applied);
+    }
+
+    /// Issue #17. A connection the store discards is closed: after `fenced`
+    /// calls that ran out of time on a server that stopped answering, and
+    /// after the store is dropped, the server has no connection from this
+    /// store. (Reproducer from the issue.)
+    #[tokio::test]
+    async fn a_discarded_connection_is_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::net::{TcpListener, TcpStream};
+        // The scripted server opens the transaction and never answers the
+        // lock-row update.
+        let (port, _) = start(Arc::new(by_kind(Answer::Hang, Answer::Rows(vec![])))).await;
+        // In front of it, a relay that counts the connections the store has
+        // open: one more at each accept, one fewer when either side closes.
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = front.local_addr().unwrap().port();
+        let open = Arc::new(AtomicUsize::new(0));
+        let n = open.clone();
+        tokio::spawn(async move {
+            while let Ok((mut a, _)) = front.accept().await {
+                let n = n.clone();
+                n.fetch_add(1, SeqCst);
+                tokio::spawn(async move {
+                    let mut b = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    let ((mut from_a, mut to_a), (mut from_b, mut to_b)) = (a.split(), b.split());
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut from_a, &mut to_b) => {}
+                        _ = tokio::io::copy(&mut from_b, &mut to_a) => {}
+                    }
+                    n.fetch_sub(1, SeqCst);
+                });
+            }
+        });
+        let sdk = SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let mut s = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks").unwrap();
+        s.conn.set_connector(Arc::new(move || {
+            Box::pin(async move {
+                let to = format!("host=127.0.0.1 port={relay} user=lock_client sslmode=disable");
+                let (client, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls)
+                    .await
+                    .map_err(|e| StoreError::Transient(e.to_string()))?;
+                Ok(PgConn::spawn(client, conn))
+            })
+        }));
+        // The default limits: each call returns at the 5 s fenced timeout.
+        let mut open_after = vec![];
+        for _ in 0..2 {
+            let out = s.fenced(&guard(), &[]).await;
+            assert!(matches!(out, FencedOutcome::Retry(_)), "{out:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            open_after.push(open.load(SeqCst));
+        }
+        drop(s);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        open_after.push(open.load(SeqCst));
+        assert_eq!(
+            open_after,
+            [0, 0, 0],
+            "connections open after fenced call 1, after call 2, after the store was dropped"
+        );
+    }
+
+    /// Issue #33. A credentials provider that never answers: the login
+    /// token cannot be signed, and the connect gives up at its limit
+    /// instead of holding the store's connection slot for ever.
+    #[tokio::test]
+    async fn a_connect_whose_credentials_stall_is_given_up() {
+        #[derive(Debug)]
+        struct Stalled;
+        impl aws_credential_types::provider::ProvideCredentials for Stalled {
+            fn provide_credentials<'a>(
+                &'a self,
+            ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                aws_credential_types::provider::future::ProvideCredentials::new(
+                    std::future::pending(),
+                )
+            }
+        }
+        let sdk = SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .credentials_provider(
+                aws_credential_types::provider::SharedCredentialsProvider::new(Stalled),
+            )
+            .build();
+        let s = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks")
+            .unwrap()
+            .with_fenced_wait(Duration::from_secs(1));
+        let start = tokio::time::Instant::now();
+        let out = tokio::time::timeout(Duration::from_secs(15), s.fenced(&guard(), &[])).await;
+        assert!(
+            matches!(out, Ok(FencedOutcome::Retry(_))),
+            "{out:?} after {:?}",
+            start.elapsed()
+        );
+        // The slot is free again: the next call does not wait behind it.
+        let out = tokio::time::timeout(Duration::from_secs(15), s.read("k")).await;
+        assert!(matches!(out, Ok(Err(_))), "{out:?}");
     }
 }

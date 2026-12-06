@@ -131,7 +131,7 @@ async fn store_on(script: impl Fn(&str, bool) -> Answer + Send + Sync + 'static)
         .dbname("postgres")
         .ssl_mode(tokio_postgres::config::SslMode::Disable);
     let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(conn);
+    let client = PgConn::spawn(client, conn);
     s.conn.install(client).await;
     s
 }

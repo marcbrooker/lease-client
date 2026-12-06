@@ -510,9 +510,12 @@ repeats what the parent, or a sibling, draws (issue #11). The client meets
 A9 and A10 across `fork` like this:
 
 - **Every owner id and nonce is drawn from the operating system's generator**
-  (`random_id`, through `getrandom`) at the moment it is needed. The client
-  keeps no generator state of its own, so a child shares nothing with its
-  parent or siblings. `rand`'s thread generator is not used: `fork` copies it
+  (`random_id`, through `getrandom`) at the moment it is needed. So are
+  `DynamoStore::fenced`'s `ClientRequestToken`s, which the client sets
+  itself rather than leave to the SDK, whose generator `fork` copies (issue
+  #34), and the jitter of the DSQL reconnect hold-off. The client keeps no
+  generator state of its own, so a child shares nothing with its parent or
+  siblings. `rand`'s thread generator is not used: `fork` copies it
   and does not reseed it. (`with_nonce_seed`, which draws nonces from a
   seeded generator, is a simulation test hook, absent from production
   builds.)
@@ -533,7 +536,11 @@ How it is checked: tested, not proved (T). `crates/lock-sim/examples/fork.rs`
 after the parent has drawn from the generator. Each builds a client and
 takes one lock through a store both can reach. The test fails if both are
 in the critical section at once; before the fix both took fence 1 under one
-owner id and held together.
+owner id and held together. `crates/lock-sim/examples/fork_tokens.rs` does
+the same with `DynamoStore`s against a local endpoint that refuses a reused
+token, as DynamoDB does; before its fix half of the workers' `fenced` calls
+came back `Unknown` with nothing applied. `scripts/check.sh --quick` runs
+both.
 
 ## 5. Backend notes
 

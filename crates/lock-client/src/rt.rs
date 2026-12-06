@@ -31,7 +31,11 @@ mod imp {
     /// A random number in `lo..=hi`.
     #[allow(dead_code)]
     pub(crate) fn random_inclusive(lo: u64, hi: u64) -> u64 {
-        rand::random_range(lo..=hi)
+        // The OS generator, not `rand`'s thread generator, which `fork`
+        // copies: forked workers would draw the same reconnect delays
+        // (issue #34).
+        use rand::TryRngCore;
+        rand::Rng::random_range(&mut rand::rngs::OsRng.unwrap_err(), lo..=hi)
     }
 }
 
