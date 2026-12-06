@@ -24,9 +24,18 @@ fn cfg() -> Config {
         max_clock_rate_error_ppm: 1_000,
         max_pause: Duration::from_millis(500),
         heartbeat_period: Duration::from_millis(800),
-        rpc_timeout: Duration::from_millis(2_500),
+        // max(heartbeat, rpc_timeout) + rpc_timeout must fit the 3.49 s
+        // hold window (Config::validate).
+        rpc_timeout: Duration::from_millis(1_500),
         retry_backoff: Duration::from_millis(100),
     }
+}
+
+/// Runs without the service: the tests below must not fail at
+/// `LockClient::new` on their own `Config` (issue #13).
+#[test]
+fn the_config_is_accepted() {
+    cfg().validate().unwrap();
 }
 
 async fn store() -> Option<DynamoStore> {

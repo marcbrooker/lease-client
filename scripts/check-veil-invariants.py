@@ -52,7 +52,9 @@ def main() -> int:
         return 0
     if not (WS / "lakefile.lean").exists():
         WS.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["cp", "-Rc", str(VEIL_SRC), str(WS)], check=True)
+        # As `cow_copy` in scripts/lib.sh: GNU cp has no -c.
+        cp = ["cp", "-Rc"] if sys.platform == "darwin" else ["cp", "-a", "--reflink=auto"]
+        subprocess.run([*cp, str(VEIL_SRC), str(WS)], check=True)
     target = WS / "Models/LockClient" / f"{module}.lean"
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.exists() or target.read_text() != derived:
@@ -62,8 +64,11 @@ def main() -> int:
         log.unlink()
     # --keep for Spec: the refinement build imports it, so keep what was built.
     keep = [] if a.p1 else ["--keep"]
+    # VEIL_MEM_GIB sets the memory guard's cap, as for scripts/check-veil.sh
+    # (default 40% of physical memory).
+    cap = ["--mem-gib", os.environ["VEIL_MEM_GIB"]] if os.environ.get("VEIL_MEM_GIB") else []
     p = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/memguard.py"), str(WS), "--",
+        [sys.executable, str(ROOT / "scripts/memguard.py"), *cap, str(WS), "--",
          sys.executable, str(BUILD), "build", str(WS), f"Models/LockClient/{module}.lean",
          "--no-beam", *keep, "--timeout", os.environ.get("VEIL_TIMEOUT", "3600")])
     if not log.exists():
@@ -72,6 +77,8 @@ def main() -> int:
     text = log.read_text()
     failed = [l for l in text.splitlines()
               if "❌" in l or "💥" in l or re.search(r"\berror:", l)
+              # Any result but ✅ (❓ unknown, ⏱ timeout, ...) is not a proof.
+              or re.search(r" \.\.\. (?!✅)\S+$", l)
               or (not a.p1 and ("declaration uses `sorry`" in l or "Trusting SMT solver" in l))]
     proved = [l for l in text.splitlines() if "✅" in l]
     print(f"{len(proved)} verification conditions proved, {len(failed)} failed")

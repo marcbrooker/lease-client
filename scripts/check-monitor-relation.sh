@@ -26,8 +26,10 @@ python3 "$ROOT/scripts/veil_spec.py" "$ROOT/verification/veil/LockClient/Protoco
   "$WS/Models/LockClient/Spec.lean"
 
 cd "$ROOT"
+# A sample file from an earlier run must not stand in for this one.
+rm -f "$SAMPLES"
 LOCK_SIM_RELATION_SAMPLES="$SAMPLES" cargo test -q -p lock-sim --release --test monitor \
-  -- --ignored --nocapture write_relation_samples 2>&1 | grep -E "samples|panicked" || true
+  -- --ignored --nocapture write_relation_samples 2>&1 | grep -E "samples|panicked"
 [[ -s "$SAMPLES" ]] || { err "no samples written"; exit 1; }
 
 LOG="$ROOT/target/monitor-relation.log"

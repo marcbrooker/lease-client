@@ -406,13 +406,24 @@ fn a_dropped_lease_writes_at_most_once_more() {
             }
             drop(lease);
             let at_drop = store.applied[1].load(Ordering::SeqCst);
-            let l = b
-                .acquire(KEY, Duration::from_secs(60))
-                .await
-                .unwrap()
-                .expect("b could not take a dropped lease's lock");
+            // `b` may not get the lock in time: here time moves only when a
+            // task sleeps, so `rpc_timeout` can end each of its takeover
+            // writes before the store applies it, and each such `Unknown`
+            // restarts its wait (issue #6; seen in 4 of 640 runs, #29). Then
+            // only the write count is checked.
+            let l = b.acquire(KEY, Duration::from_secs(60)).await.unwrap();
             let after = store.applied[1].load(Ordering::SeqCst) - at_drop;
             assert!(after <= 1, "{after} writes by the dropped lease landed");
+            let Some(l) = l else {
+                assert_eq!(store.inner.get(KEY).unwrap().record.owner, 1);
+                sleep(cfg().lease * 2).await;
+                assert_eq!(
+                    store.applied[1].load(Ordering::SeqCst) - at_drop,
+                    after,
+                    "the dropped lease kept writing"
+                );
+                return;
+            };
             assert!(l.fence() > fence);
             sleep(cfg().lease * 2).await;
             assert_eq!(

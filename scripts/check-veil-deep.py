@@ -156,7 +156,9 @@ def main():
 
     if not (WS / "lakefile.lean").exists():
         WS.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["cp", "-Rc", str(VEIL_SRC), str(WS)], check=True)
+        # As `cow_copy` in scripts/lib.sh: GNU cp has no -c.
+        cp = ["cp", "-Rc"] if sys.platform == "darwin" else ["cp", "-a", "--reflink=auto"]
+        subprocess.run([*cp, str(VEIL_SRC), str(WS)], check=True)
     dest = WS / "Models/LockClient/Deep.lean"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text)

@@ -351,12 +351,12 @@ builds Rust runs `--quick` first:
 | `--quick` | fmt, clippy (default and all features), all tests, the await audit, the scripts' self-tests | any change | ~3 min |
 | `--driver` | the simulation and the model monitor (`LOCK_SIM_SEEDS`, default 200), Shuttle | `lock-client`'s driver, `lock-sim` | ~10 min |
 | `--core` | re-extract the core with Charon and Aeneas, then the Aeneas and refinement proofs | `lock-core` | ~10 min |
-| `--model` | the nine Veil model checks (13.5 GiB), then the proofs | `Protocol.lean` | ~10 min |
+| `--model` | the nine Veil model checks (13.5 GiB), the P1 and P5 invariant behind `p1_p5_invariant` (cvc5), then the proofs | `Protocol.lean` | ~35 min |
 | `--proofs` | the Aeneas and refinement proofs | `verification/aeneas` or `refinement` | ~1 min warm |
 | `--relation` | the monitor's `R`, `E` and `CmdR` against `Relation.lean` | the monitor, `Relation.lean` | ~1 min |
 | `--mutants` | cancellation, simulation and proof mutants: each must be caught | after changing a test or a proof | ~45 min |
 | `--dynamodb`, `--dsql` | conformance against the real service (below) | a backend or the codec | |
-| `--all` | every level but the real services | before a release | ~1.5 h |
+| `--all` | every level but the real services | before a release | ~2 h |
 
 It stops at the first failure and prints each step's result and time.
 `--dry-run` lists the steps; `--base REF` changes what `--auto` compares

@@ -1,8 +1,8 @@
 /-
 Axiom audit. scripts/check-refinement.sh fails if any theorem below depends
-on `sorryAx`, or if any theorem other than the four P1 and P5 run theorems
+on `sorryAx`, or if any theorem other than the six P1 and P5 run theorems
 depends on the trusted `p1_p5_invariant` (Trusted.lean). The expected axioms
-are `propext`, `Classical.choice` and `Quot.sound`, and for those four also
+are `propext`, `Classical.choice` and `Quot.sound`, and for those six also
 `LockRefinement.p1_p5_invariant`.
 -/
 import LockRefinement.Simulation

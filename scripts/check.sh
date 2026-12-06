@@ -6,13 +6,13 @@
 #   scripts/check.sh --quick       # fmt, clippy, tests, await audit   (~3 min)
 #   scripts/check.sh --driver      # + simulation, model monitor, Shuttle
 #   scripts/check.sh --core        # + re-extract the core, Aeneas and refinement proofs
-#   scripts/check.sh --model       # + Veil model checks and refinement (13.5 GiB)
+#   scripts/check.sh --model       # + Veil model checks, the P1/P5 invariant (cvc5), refinement
 #   scripts/check.sh --proofs      # Aeneas and refinement proofs, no re-extraction
 #   scripts/check.sh --relation    # the monitor's relations against Relation.lean
 #   scripts/check.sh --mutants     # cancellation, simulation and proof mutants (~45 min)
 #   scripts/check.sh --dynamodb    # conformance against a real table (needs its env vars)
 #   scripts/check.sh --dsql        # conformance against a real cluster (needs its env vars)
-#   scripts/check.sh --all         # every level except the real services (~1.5 h)
+#   scripts/check.sh --all         # every level except the real services (~2 h)
 #
 # Levels combine (`--core --driver`). `--quick` runs first whenever another
 # level is given, except `--proofs`, `--relation` and the conformance tests
@@ -179,6 +179,9 @@ if [[ $core == 1 ]]; then
 fi
 if [[ $model == 1 ]]; then
   step "Veil model checks" "$ROOT/scripts/check-veil.sh"
+  # The refinement takes P1 and P5 from the axiom `p1_p5_invariant`; this
+  # re-establishes it for the model as it now is (issue #25).
+  step "P1 and P5 invariant (cvc5)" python3 scripts/check-veil-invariants.py --p1
 fi
 if [[ $proofs == 1 ]]; then
   step "Aeneas proofs" env VERIFY_AENEAS_SKIP_RUST=1 "$ROOT/scripts/verify-aeneas.sh"

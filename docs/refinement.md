@@ -151,8 +151,10 @@ cvc5, and that the two modules, elaborated from the same text by
 - `multiRun_mutex`: two cores of a multi-core run that both judge their
   leases valid at the same time are the same core.
 - `run_no_spurious_loss` and `multiRun_no_spurious_loss`: P5 along runs.
+- `drun_mutex` and `drun_no_spurious_loss`: P1 and P5 with cancellation
+  (`Cancel.lean`).
 
-The axiom audit shows `p1_p5_invariant` in these four theorems and no
+The axiom audit shows `p1_p5_invariant` in these six theorems and no
 others, and `scripts/check-refinement.sh` fails if any other theorem comes
 to depend on it.
 
