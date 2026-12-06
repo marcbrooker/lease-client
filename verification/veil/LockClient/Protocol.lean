@@ -6,17 +6,18 @@ set_option veil.violationIsError false
 
 /-
   Lock client protocol model. See docs/spec.md for the properties (P1-P7) and
-  assumptions (A1-A9) this model refers to.
+  assumptions (A1-A10) this model refers to.
 
   What is modelled:
   - Several clients, each a sequential state machine with one outstanding
     write slot and one outstanding read slot.
   - One lock record in a linearizable store (A5), with owner, fence, version,
     released flag and the writer nonce of the last write. Nonces come from a
-    global counter, so they are unique (A9). A client knows the send time of
-    a nonce only while it tracks the request: its current request and at most
-    one earlier request whose outcome was Unknown (`pend`). This matches the
-    Rust core (`cur` and `pending`).
+    global counter, so they are unique (A9), and clients are distinct
+    indices of one type, so client ids are unique (A10). A client knows the
+    send time of a nonce only while it tracks the request: its current
+    request and at most one earlier request whose outcome was Unknown
+    (`pend`). This matches the Rust core (`cur` and `pending`).
   - Real time as a global counter `now`. Clock-rate error and pause bounds are
     folded into two real-time quantities (spec 3.2):
       holdMax  latest real time after a lease start that a holder may act
