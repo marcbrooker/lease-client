@@ -45,7 +45,7 @@ fn cfg() -> Config {
 
 /// Executions that reached the property they check, by test, for the
 /// non-vacuity check after each test (plain statics: they span executions).
-static REACHED: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+static REACHED: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 
 fn reached(test: usize) {
     REACHED[test].fetch_add(1, Ordering::Relaxed);
@@ -274,8 +274,9 @@ fn status_guard_and_validity_agree_across_tasks() {
                         if seen.status != LeaseStatus::Held {
                             assert!(
                                 seen.guard.is_none(),
-                                "status {:?} with a guard",
-                                seen.status
+                                "status {:?} with a guard {:?}",
+                                seen.status,
+                                seen.guard
                             );
                         }
                         if ended {
@@ -666,3 +667,91 @@ fn the_connection_slot_under_concurrent_and_cancelled_requests() {
 /// connection, executions with a failed connect, requests held off,
 /// requests that timed out waiting for the slot.
 static SLOT_SEEN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// A session that ends `Lost`, with a task reading the `Lease` meanwhile.
+/// `Lost` is rare in `status_guard_and_validity_agree_across_tasks` (about
+/// 1 run in 1,500), so there its rule had almost no coverage: once the
+/// status has left `Held`, the guard is gone, and it never comes back. Here
+/// another session takes the lock straight in the store at a random point,
+/// so every run ends `Lost`.
+#[test]
+fn a_lost_session_drops_its_guard() {
+    check(|| {
+        block_on(async {
+            let store = TestStore::new(0);
+            let a = client(&store, 1);
+            let Ok(Some(lease)) = a.acquire(KEY, Duration::from_secs(5)).await else {
+                return;
+            };
+            let lease = Arc::new(lease);
+            let done = Arc::new(AtomicBool::new(false));
+            let observer = spawn({
+                let (lease, done) = (lease.clone(), done.clone());
+                async move {
+                    let mut ended = false;
+                    while !done.load(Ordering::SeqCst) {
+                        let seen = look(&lease);
+                        if seen.status != LeaseStatus::Held || ended {
+                            ended = true;
+                            assert!(
+                                seen.guard.is_none(),
+                                "status {:?} with a guard",
+                                seen.status
+                            );
+                        }
+                        yield_now().await;
+                    }
+                }
+            });
+            // Another session takes the lock, at a random point.
+            for _ in 0..shuttle::rand::thread_rng().gen_range(0..4) {
+                sleep(Duration::from_secs(1)).await;
+            }
+            // A heartbeat may land between the read and the write: retry.
+            loop {
+                let cur = store.inner.get(KEY).unwrap();
+                let mut stolen = cur;
+                stolen.record.owner = 2;
+                stolen.record.fence = cur.record.version + 1;
+                stolen.record.version = cur.record.version + 1;
+                stolen.record.writer = 99;
+                if store.inner.cas_now(KEY, Some(cur.record.version), stolen) == CasOutcome::Ok {
+                    break;
+                }
+            }
+            // The next heartbeat meets the new record.
+            for _ in 0..20 {
+                if lease.status() != LeaseStatus::Held {
+                    break;
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+            // Time moves only when a task sleeps, so the holder may not have
+            // run yet: nothing to check then.
+            let st = lease.status();
+            if st == LeaseStatus::Held {
+                done.store(true, Ordering::SeqCst);
+                observer.await.unwrap();
+                return;
+            }
+            // Usually `Lost`; `Expired` if the heartbeat timed out first.
+            assert!(
+                matches!(st, LeaseStatus::Lost | LeaseStatus::Expired),
+                "{st:?}"
+            );
+            assert!(
+                lease.guard().is_none(),
+                "{st:?} with a guard {:?}; status now {:?}; store {:?}",
+                lease.guard(),
+                lease.status(),
+                store.inner.get(KEY)
+            );
+            done.store(true, Ordering::SeqCst);
+            observer.await.unwrap();
+            if st == LeaseStatus::Lost {
+                reached(5);
+            }
+        });
+    });
+    assert_reached(5);
+}
