@@ -82,6 +82,8 @@ pub struct DynamoStore {
     key_attr: String,
     /// How long `fenced` waits for DynamoDB, SDK retries included.
     fenced_timeout: Duration,
+    /// How long `read` and `cas` wait for DynamoDB, SDK retries included.
+    request_timeout: Duration,
 }
 
 /// How many times `cas` sends a write again after `TransactionConflictException`,
@@ -142,6 +144,7 @@ impl DynamoStore {
             table: table.into(),
             key_attr: "key".to_string(),
             fenced_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
         }
     }
 
@@ -173,8 +176,17 @@ impl DynamoStore {
         self
     }
 
+    /// How long `read` and `cas` wait for DynamoDB's answer, the SDK's
+    /// retries included. The default is 5 s. The driver's `rpc_timeout` ends
+    /// its own wait sooner; this bounds a call made some other way.
+    pub fn with_request_timeout(mut self, limit: Duration) -> Self {
+        self.request_timeout = limit;
+        self
+    }
+
     /// Builds a store from the default AWS configuration chain.
     pub async fn from_env(table: impl Into<String>) -> Self {
+        // await-audit: setup: building a store from the environment is setup the application does once, not a request the lock client makes.
         let cfg = aws_config::load_from_env().await;
         Self::new(Client::new(&cfg), table)
     }
@@ -325,7 +337,32 @@ impl DynamoStore {
 }
 
 impl Store for DynamoStore {
+    /// Bounded by `with_request_timeout` (default 5 s), whoever calls it.
     async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
+        let limit = self.request_timeout;
+        match tokio::time::timeout(limit, self.read_unbounded(key)).await {
+            Ok(r) => r,
+            Err(_) => Err(StoreError::Transient(format!(
+                "no answer within the request timeout {limit:?}"
+            ))),
+        }
+    }
+
+    /// Bounded by `with_request_timeout` (default 5 s), whoever calls it. A
+    /// write that runs out of time may have been applied: `Unknown`.
+    async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
+        let limit = self.request_timeout;
+        match tokio::time::timeout(limit, self.cas_unbounded(key, expect, new)).await {
+            Ok(r) => r,
+            Err(_) => {
+                CasOutcome::Unknown(format!("no answer within the request timeout {limit:?}"))
+            }
+        }
+    }
+}
+
+impl DynamoStore {
+    async fn read_unbounded(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
         let (k, v) = self.key(key);
         let out = self
             .client
@@ -351,7 +388,7 @@ impl Store for DynamoStore {
         }
     }
 
-    async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
+    async fn cas_unbounded(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
         if let Err(e) = codec::check(&new) {
             return CasOutcome::Fatal(e.to_string());
         }

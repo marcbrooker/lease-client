@@ -199,6 +199,7 @@ mod imp {
 
         impl<T> Receiver<T> {
             pub async fn recv(&mut self) -> Option<T> {
+                // await-audit: task: as tokio's `recv`: the holder task waits for release requests, and the `Lease` that sends them closes the channel when dropped.
                 self.0.next().await
             }
         }

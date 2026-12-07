@@ -941,10 +941,16 @@ produces a counterexample:
   Clients drop `acquire` and `release` at random points and acquire again
   with the same owner id. P1 to P3 hold, and the model monitor replays the
   runs as crashes (`cancelling_runs_follow_the_model`).
-- **Untimed waits** (`scripts/audit-awaits.py`). Every wait on a lock,
-  channel or task handle in the client crate must say why it cannot wait
-  forever: a timeout bounds it, it waits on a spawned task, or nothing else
-  can hold it. The script fails on any wait without that note.
+- **Untimed waits** (`scripts/audit-awaits.py`). Every `.await` in the
+  client crate's non-test code must be bounded in a way the script can see:
+  it is of or inside a `timeout(..)`, a sleep, or a request on DSQL's
+  connection slot (whose limit is a required `Duration`); or it awaits a
+  crate function whose own awaits are all bounded; or its function is only
+  ever awaited in a bounded position. The rest need a note with a reason
+  (`task`, `local`, `setup`, or `bounded`), and the script reports how many
+  there are. It found that `DynamoStore::read` and `cas` had no limit of
+  their own (now `with_request_timeout`) and that the DSQL slot trusted the
+  connector to bound its connect (it now enforces a limit itself).
 - **`lock-core`.** 20 unit tests of acquisition, heartbeats, ambiguous
   outcomes and release, including release while a heartbeat is unresolved.
 - **`lock-client` driver.** 27 tests in `tests/driver.rs`. Six check the

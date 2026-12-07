@@ -101,11 +101,16 @@ pub struct ConnSlot<C> {
     /// After a failed connect, when the next may start (`Reconnect`).
     reconnect: Arc<Mutex<Reconnect>>,
     connector: Connector<C>,
+    /// The limit on one connect, enforced here whatever the connector does.
+    connect_limit: Duration,
 }
 
 impl<C: Conn> ConnSlot<C> {
-    pub fn new(connector: Connector<C>) -> Self {
+    /// `connect_limit` bounds each connect, whatever `connector` does: a
+    /// connect that does not finish in time fails `Transient`.
+    pub fn new(connector: Connector<C>, connect_limit: Duration) -> Self {
         ConnSlot {
+            connect_limit,
             slot: Arc::new(AsyncMutex::new(Slot::Empty)),
             reconnect: Arc::default(),
             connector,
@@ -169,14 +174,15 @@ impl<C: Conn> ConnSlot<C> {
     ///
     /// `wait` bounds the wait for the connection (`None`: unbounded; every
     /// holder is bounded by its own `limit`). A request that gives up there
-    /// has sent nothing. `limit` bounds `f` once it has the connection
-    /// (`None`: no limit). If `f` runs out of time, the connection is
+    /// has sent nothing. `limit` bounds `f` once it has the connection; it is
+    /// not optional, so no request can hold the connection for ever. If `f`
+    /// runs out of time, the connection is
     /// discarded as for an aborted request: `f` has started, so it may have
     /// sent something.
     pub async fn with_conn<T, F>(
         &self,
         wait: Option<Duration>,
-        limit: Option<Duration>,
+        limit: Duration,
         f: F,
     ) -> Result<Option<T>, StoreError>
     where
@@ -189,6 +195,7 @@ impl<C: Conn> ConnSlot<C> {
             self.slot.clone(),
             self.reconnect.clone(),
             self.connector.clone(),
+            self.connect_limit,
             wait,
             limit,
             f,
@@ -225,8 +232,9 @@ async fn request<C, T, F>(
     slot: Arc<AsyncMutex<Slot<C>>>,
     reconnect: Arc<Mutex<Reconnect>>,
     connector: Connector<C>,
+    connect_limit: Duration,
     wait: Option<Duration>,
-    limit: Option<Duration>,
+    limit: Duration,
     f: F,
 ) -> Result<Option<T>, StoreError>
 where
@@ -258,8 +266,12 @@ where
             }
             let connect = connector();
             *guard = Slot::Connecting(rt::spawn(async move {
-                // await-audit: bounded: the connector bounds itself (the DSQL connect has a 10 s limit).
-                let r = connect.await;
+                let r = match rt::timeout(connect_limit, connect).await {
+                    Ok(r) => r,
+                    Err(_) => Err(StoreError::Transient(format!(
+                        "connect did not finish within {connect_limit:?}"
+                    ))),
+                };
                 (r, Instant::now())
             }));
             fresh = true;
@@ -306,13 +318,10 @@ where
     let Slot::Ready(client) = &mut *slot.conn else {
         unreachable!("connected above");
     };
-    let out = match limit {
-        None => f(client).await,
-        Some(d) => match rt::timeout(d, f(client)).await {
-            Ok(out) => out,
-            // `slot` is not done, so dropping it discards the connection.
-            Err(_) => return Ok(None),
-        },
+    let out = match rt::timeout(limit, f(client)).await {
+        Ok(out) => out,
+        // `slot` is not done, so dropping it discards the connection.
+        Err(_) => return Ok(None),
     };
     slot.done = true;
     Ok(Some(out))
@@ -338,24 +347,31 @@ mod tests {
         let connects = Arc::new(AtomicUsize::new(0));
         let n = connects.clone();
         // The first connect fails after 3 s; later ones succeed at once.
-        let slot = ConnSlot::new(Arc::new(move || {
-            let first = n.fetch_add(1, SeqCst) == 0;
-            Box::pin(async move {
-                if first {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    return Err(StoreError::Fatal("28P01 (the first connect)".into()));
-                }
-                Ok(Fake)
-            })
-        }));
+        let slot = ConnSlot::new(
+            Arc::new(move || {
+                let first = n.fetch_add(1, SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        return Err(StoreError::Fatal("28P01 (the first connect)".into()));
+                    }
+                    Ok(Fake)
+                })
+            }),
+            Duration::from_secs(3600),
+        );
         // A request gives up after 2 s, the default `rpc_timeout`.
-        let request = slot.with_conn(None, None, |_: &mut Fake| Box::pin(async {}));
+        let request = slot.with_conn(None, Duration::from_secs(3600), |_: &mut Fake| {
+            Box::pin(async {})
+        });
         let gave_up = tokio::time::timeout(Duration::from_secs(2), request).await;
         assert!(gave_up.is_err());
         tokio::time::sleep(Duration::from_secs(3600)).await;
         // The request an hour later, and the connects started.
         let out = slot
-            .with_conn(None, None, |_: &mut Fake| Box::pin(async {}))
+            .with_conn(None, Duration::from_secs(3600), |_: &mut Fake| {
+                Box::pin(async {})
+            })
             .await;
         assert_eq!((out, connects.load(SeqCst)), (Ok(Some(())), 2));
     }
@@ -376,25 +392,30 @@ mod tests {
         let connects = Arc::new(AtomicUsize::new(0));
         let first_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (n, fc) = (connects.clone(), first_closed.clone());
-        let slot = ConnSlot::new(Arc::new(move || {
-            let first = n.fetch_add(1, SeqCst) == 0;
-            let fc = fc.clone();
-            Box::pin(async move {
-                if first {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    return Ok(Closing(fc));
-                }
-                Ok(Closing(Arc::default()))
-            })
-        }));
-        let request = slot.with_conn(None, None, |_: &mut Closing| Box::pin(async {}));
+        let slot = ConnSlot::new(
+            Arc::new(move || {
+                let first = n.fetch_add(1, SeqCst) == 0;
+                let fc = fc.clone();
+                Box::pin(async move {
+                    if first {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        return Ok(Closing(fc));
+                    }
+                    Ok(Closing(Arc::default()))
+                })
+            }),
+            Duration::from_secs(3600),
+        );
+        let request = slot.with_conn(None, Duration::from_secs(3600), |_: &mut Closing| {
+            Box::pin(async {})
+        });
         assert!(tokio::time::timeout(Duration::from_secs(2), request)
             .await
             .is_err());
         tokio::time::sleep(Duration::from_secs(10)).await;
         first_closed.store(true, SeqCst);
         let out = slot
-            .with_conn(None, None, |c: &mut Closing| {
+            .with_conn(None, Duration::from_secs(3600), |c: &mut Closing| {
                 Box::pin(async move { c.is_closed() })
             })
             .await;

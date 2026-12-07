@@ -128,6 +128,7 @@ impl PgConn {
         F: std::future::Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
     {
         let task = tokio::spawn(async move {
+            // await-audit: task: drives this connection's socket for as long as it is open; it is its own task, aborted when its PgConn is dropped (issue #17).
             let _ = conn.await;
         });
         PgConn {
@@ -406,17 +407,23 @@ impl DsqlStore {
             sdk,
             role,
             table,
-            conn: ConnSlot::new(Arc::new(move || {
-                let (sdk, endpoint, region, role) = (
-                    sdk_c.clone(),
-                    endpoint_c.clone(),
-                    region_c.clone(),
-                    role_c.clone(),
-                );
-                // Bounded by the connect timeout, not by any one request's
-                // `rpc_timeout`: the slot runs it in its own task.
-                Box::pin(async move { connect(&sdk, &endpoint, &region, Login::Role(&role)).await })
-            })),
+            conn: ConnSlot::new(
+                Arc::new(move || {
+                    let (sdk, endpoint, region, role) = (
+                        sdk_c.clone(),
+                        endpoint_c.clone(),
+                        region_c.clone(),
+                        role_c.clone(),
+                    );
+                    // Bounded by the connect timeout, not by any one
+                    // request's `rpc_timeout`: the slot runs it in its own
+                    // task, under `CONNECT_TIMEOUT` (as `connect` itself is).
+                    Box::pin(
+                        async move { connect(&sdk, &endpoint, &region, Login::Role(&role)).await },
+                    )
+                }),
+                CONNECT_TIMEOUT,
+            ),
             fenced_wait: Duration::from_secs(5),
             fenced_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(5),
@@ -424,7 +431,7 @@ impl DsqlStore {
     }
 
     #[cfg(distributed_lock_test_hooks)]
-    async fn connect(&self) -> Result<PgConn, StoreError> {
+    async fn connect_role(&self) -> Result<PgConn, StoreError> {
         connect(
             &self.sdk,
             &self.endpoint,
@@ -565,7 +572,7 @@ impl DsqlStore {
     /// `distributed_lock_test_hooks` cfg.
     #[cfg(distributed_lock_test_hooks)]
     pub async fn connect_for_tests(&self) -> Result<Client, StoreError> {
-        self.connect().await.map(PgConn::detach)
+        self.connect_role().await.map(PgConn::detach)
     }
 
     #[cfg(distributed_lock_test_hooks)]
@@ -595,7 +602,7 @@ impl DsqlStore {
             .conn
             .with_conn(
                 Some(self.fenced_wait),
-                Some(self.fenced_timeout),
+                self.fenced_timeout,
                 move |c: &mut PgConn| {
                     Box::pin(async move {
                         let tx = c.transaction().await?;
@@ -666,6 +673,7 @@ impl DsqlAdmin {
         region: &str,
     ) -> Result<DsqlAdmin, StoreError> {
         Ok(DsqlAdmin {
+            // await-audit: setup: DsqlAdmin is one-time setup the application runs, not a request the lock client makes.
             client: connect(sdk, endpoint, region, Login::Admin).await?.detach(),
         })
     }
@@ -677,6 +685,7 @@ impl DsqlAdmin {
     pub async fn batch_execute(&self, sql: &str) -> Result<(), StoreError> {
         self.client
             .batch_execute(sql)
+            // await-audit: setup: DsqlAdmin is one-time setup the application runs, not a request the lock client makes.
             .await
             .map_err(|e| StoreError::Fatal(describe(&e)))
     }
@@ -691,6 +700,7 @@ impl DsqlAdmin {
              fence bigint NOT NULL, version bigint NOT NULL, released boolean NOT NULL, \
              writer bigint NOT NULL, lease_ms bigint NOT NULL)"
         ))
+        // await-audit: setup: DsqlAdmin is one-time setup the application runs, not a request the lock client makes.
         .await
     }
 
@@ -707,11 +717,13 @@ impl DsqlAdmin {
         let exists = !self
             .client
             .query("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&role])
+            // await-audit: setup: DsqlAdmin is one-time setup the application runs, not a request the lock client makes.
             .await
             .map_err(fatal)?
             .is_empty();
         if !exists {
             self.batch_execute(&format!("CREATE ROLE {role} WITH LOGIN"))
+                // await-audit: setup: DsqlAdmin is one-time setup the application runs, not a request the lock client makes.
                 .await?;
         }
         let mapped = !self
@@ -720,11 +732,13 @@ impl DsqlAdmin {
                 "SELECT 1 FROM sys.iam_pg_role_mappings WHERE pg_role_name = $1 AND arn = $2",
                 &[&role, &iam_arn],
             )
+            // await-audit: setup: DsqlAdmin is one-time setup the application runs, not a request the lock client makes.
             .await
             .map_err(fatal)?
             .is_empty();
         if !mapped {
             self.batch_execute(&format!("AWS IAM GRANT {role} TO '{iam_arn}'"))
+                // await-audit: setup: DsqlAdmin is one-time setup the application runs, not a request the lock client makes.
                 .await?;
         }
         Ok(())
@@ -742,6 +756,7 @@ impl DsqlAdmin {
         self.batch_execute(&format!(
             "GRANT SELECT, INSERT, UPDATE ON {table} TO {role}"
         ))
+        // await-audit: setup: DsqlAdmin is one-time setup the application runs, not a request the lock client makes.
         .await
     }
 }
@@ -752,7 +767,7 @@ impl Store for DsqlStore {
         let limit = self.request_timeout;
         let r = self
             .conn
-            .with_conn(None, Some(limit), move |c: &mut PgConn| {
+            .with_conn(None, limit, move |c: &mut PgConn| {
                 Box::pin(async move { Self::read_on(c, &table, &key).await })
             })
             .await?;
@@ -780,7 +795,7 @@ impl Store for DsqlStore {
         let limit = self.request_timeout;
         let res = self
             .conn
-            .with_conn(None, Some(limit), move |c: &mut PgConn| Box::pin(async move {
+            .with_conn(None, limit, move |c: &mut PgConn| Box::pin(async move {
                 let key = key.as_str();
                 let applied = match expect {
                     None => {

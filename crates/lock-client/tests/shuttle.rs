@@ -546,30 +546,47 @@ fn the_connection_slot_under_concurrent_and_cancelled_requests() {
             let slot = {
                 let (connects, connecting, failed) =
                     (connects.clone(), connecting.clone(), failed.clone());
-                Arc::new(ConnSlot::new(Arc::new(move || {
-                    let (connects, connecting, failed) =
-                        (connects.clone(), connecting.clone(), failed.clone());
-                    Box::pin(async move {
-                        let n = connecting.fetch_add(1, Ordering::SeqCst);
-                        assert_eq!(n, 0, "two connects at once");
-                        let id = connects.fetch_add(1, Ordering::SeqCst);
-                        yields(0, 4).await;
-                        if shuttle::rand::thread_rng().gen_range(0..4) == 0 {
-                            yields(0, 20).await; // a slow connect
-                        }
-                        let r = if shuttle::rand::thread_rng().gen_range(0..4) == 0 {
-                            failed.store(true, Ordering::SeqCst);
-                            Err(StoreError::Transient("53300 too many connections".into()))
-                        } else {
-                            Ok(FakeConn {
-                                id,
-                                closed: Arc::default(),
-                            })
-                        };
-                        connecting.fetch_sub(1, Ordering::SeqCst);
-                        r
-                    })
-                })))
+                Arc::new(ConnSlot::new(
+                    Arc::new(move || {
+                        let (connects, connecting, failed) =
+                            (connects.clone(), connecting.clone(), failed.clone());
+                        Box::pin(async move {
+                            let n = connecting.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(n, 0, "two connects at once");
+                            // The slot's connect limit can end a connect
+                            // part-way (under Shuttle any timeout may fire
+                            // early): it is over then, and has failed.
+                            struct Over(Arc<AtomicUsize>, Arc<AtomicBool>, bool);
+                            impl Drop for Over {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::SeqCst);
+                                    if !self.2 {
+                                        self.1.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                            let mut over = Over(connecting.clone(), failed.clone(), false);
+                            let id = connects.fetch_add(1, Ordering::SeqCst);
+                            yields(0, 4).await;
+                            if shuttle::rand::thread_rng().gen_range(0..4) == 0 {
+                                yields(0, 20).await; // a slow connect
+                            }
+                            let r = if shuttle::rand::thread_rng().gen_range(0..4) == 0 {
+                                failed.store(true, Ordering::SeqCst);
+                                Err(StoreError::Transient("53300 too many connections".into()))
+                            } else {
+                                Ok(FakeConn {
+                                    id,
+                                    closed: Arc::default(),
+                                })
+                            };
+                            over.2 = true;
+                            drop(over);
+                            r
+                        })
+                    }),
+                    Duration::from_secs(3600),
+                ))
             };
             let busy = Arc::new(AtomicUsize::new(0));
             let abandoned: Arc<shuttle::sync::Mutex<Vec<usize>>> = Arc::default();
@@ -591,7 +608,7 @@ fn the_connection_slot_under_concurrent_and_cancelled_requests() {
                         let (busy, abandoned_) = (busy.clone(), abandoned.clone());
                         let req = slot.with_conn(
                             bounded.then_some(Duration::from_millis(300)),
-                            None,
+                            Duration::from_secs(3600),
                             move |c: &mut FakeConn| {
                                 Box::pin(async move {
                                     let abandoned = abandoned_;
