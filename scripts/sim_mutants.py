@@ -99,9 +99,16 @@ MUTANTS = [
     Mutant(
         "no-poll",
         "waiters do not poll, so a takeover after a crash can take two leases (P9)",
+        # Since the heartbeat schedule and retry cap also use `poll`
+        # (lock_core::next_heartbeat, retry_delay), mutate only the waiter's
+        # wake-up, as the proof mutant wake-at-lease-end does.
         "crates/lock-core/src/lib.rs",
-        """            poll: if heartbeat == 0 { 1 } else { heartbeat },""",
-        """            poll: if heartbeat == 0 { 1 } else { lease },""",
+        """    if now <= lease_end && lease_end - now > cfg.poll {
+        now + cfg.poll
+    } else {
+        lease_end
+    }""",
+        """    lease_end""",
         "crashes",
         "P9",
     ),
