@@ -374,6 +374,37 @@ This is the class of the dynamodb-lock-rs bug confirmed on real DynamoDB on
 String form, and a waiter blocked far past its deadline. No protocol proof
 catches this; a round-trip proof plus a conformance test does.
 
+### Liveness bounds and their fault budgets
+
+Every promise that something happens in time, as a formula with the faults
+it allows, and what checks it. Times are on the client's local clock unless
+the row says otherwise. `L` is the lease, `H` the hold window, `p` the
+heartbeat period (the core's `poll`), `r` the `rpc_timeout`, `ρ` the clock
+rate bound. A promise with no proof or test does not belong in this table,
+or anywhere else in the documentation.
+
+| Promise | Bound | Faults allowed | Checked by |
+|---|---|---|---|
+| `acquire` returns (P8) | `deadline + r` (plus `r·ρ/(1-ρ)` of timer slew) | any | A: `step_spec` (`DeadlineOk`), `retry_at_spec`; T: `p8_holds_*` |
+| A failed read is retried | at most `r + p` after it was sent | any | A: `retry_delay_spec`, `retry_at_spec`; T: simulation liveness check |
+| A store that is back is seen | a read answered by the deadline `d`, if every read from `b` on is answered and `b + 2r ≤ d` | reads fail before `b` | A: `store_back_seen`; T: simulation liveness check |
+| A holder keeps its lease through an outage | the heartbeat is resolved before the hold window ends, if the store answers from `b` with `b + 2r ≤ lease start + H` | reads and writes fail before `b` | A: `store_back_seen`, `give_up_at_spec`; T: `a_store_back_before_the_lease_runs_out_keeps_the_lease` |
+| Heartbeats keep their period | the next is at most `p` after the last was sent, a period after an overdue one, never in a burst | any | A: `first_heartbeat_spec`, `next_heartbeat_spec`; T: `heartbeat_schedule.rs` |
+| Takeover after a crash (P9) | `obs + L + 2r` from the waiter's first observation of the final record; `L(1+ρ)/(1-ρ) + p + 2r` real time as stated | none: every read and write answered within `r` | A: `takeover_path`, `takeover_entry`; T: crash scenario |
+| Takeover with `Unknown` writes | `(k + 1)(L + 3r)` after the first observation, for `k` takeover writes answered `Unknown` that did not land | `k` lost write replies | A: `takeover_unknown`, `takeover_cas_unknown` |
+| A heartbeat stops being resolved | at the end of the hold window (`Expired` or `NotReleased`) | any | A: `step_release_spec`, `give_up_at_spec` |
+| `release` returns | within `r` if no heartbeat is out, else by the end of the hold window plus `r` | any | A: `step_release_spec`; T: `release_hang.rs`, `black_hole_release_returns` |
+| A DSQL connect ends | within 10 s, credentials fetch included; 3 s per address | any | T: `dsql_connect_stall.rs`, `a_connect_whose_credentials_stall_is_given_up` |
+| `DsqlStore::fenced` returns | `fenced_wait` + one connect + `fenced_timeout` | any | T: `black_hole_fenced_*`, `a_fenced_call_the_server_stops_answering_*` |
+| `DynamoStore::fenced` returns | `fenced_timeout` | any | T: `black_hole_fenced_returns_unknown` |
+| A store future the caller stops polling holds nothing | the connection is free within its request's limit | any | T: `an_unpolled_acquire_does_not_cost_another_keys_lease`, `a_queued_fenced_left_unpolled_*` |
+
+Not covered: a takeover bound for faults other than `k` lost write replies
+(a read that fails during the takeover only delays it by the retry bound
+above, but no theorem composes the two), and real time for every row but
+P9 (`LockCore.Clocks` relates the clocks; the composition is argued, spec
+3.2).
+
 ## 3. The protocol, in enough detail to model
 
 Constants shared by every client using a lock: lease `L`, maximum clock rate

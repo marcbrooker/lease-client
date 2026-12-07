@@ -167,7 +167,7 @@ if [[ $quick == 1 ]]; then
     cargo run -q -p lock-sim --example fork_tokens --features lock-client/dynamodb'
   step "await audit" python3 scripts/audit-awaits.py
   step "script self-tests" bash -c \
-    'python3 scripts/audit-awaits.py --self-test && python3 scripts/veil_expect_test.py -q && python3 scripts/check_veil_wrapper_test.py'
+    'python3 scripts/audit-awaits.py --self-test && python3 scripts/veil_expect_test.py -q && python3 scripts/check_veil_wrapper_test.py && python3 scripts/check_bounds_table.py'
 fi
 extract() {
   local tools="${LOCK_CLIENT_TOOLS:-$ROOT/target/verification-tools/aeneas-5a392f4}"
