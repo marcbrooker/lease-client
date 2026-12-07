@@ -185,7 +185,10 @@ if [[ $model == 1 ]]; then
   step "Veil model checks" "$ROOT/scripts/check-veil.sh"
   # The refinement takes P1 and P5 from the axiom `p1_p5_invariant`; this
   # re-establishes it for the model as it now is (issue #25).
-  step "P1 and P5 invariant (cvc5)" python3 scripts/check-veil-invariants.py --p1
+  # One build slot: two slots of this module peak past the memory cap, and
+  # it needs about 40 minutes alone, so the default hour is too tight.
+  step "P1 and P5 invariant (cvc5)" env UNVEIL_BUILD_SLOTS="${UNVEIL_BUILD_SLOTS:-1}" \
+    VEIL_TIMEOUT="${VEIL_TIMEOUT:-7200}" python3 scripts/check-veil-invariants.py --p1
 fi
 if [[ $proofs == 1 ]]; then
   step "Aeneas proofs" env VERIFY_AENEAS_SKIP_RUST=1 "$ROOT/scripts/verify-aeneas.sh"
