@@ -1063,7 +1063,10 @@ produces a counterexample:
   message to the call's last, and DynamoDB's endpoint stalls on each SDK
   attempt, before it answers or after the headers, and the credentials
   provider stalls. Every call must return within its limits, and the store
-  must answer the same call afterwards.
+  must answer the same call afterwards. Once the store is dropped, nothing
+  may be left: no connection open at the server (the fakes keep reading
+  until the client closes) and no task of the store's still alive (tokio's
+  runtime metrics). The connection check catches issue #17 brought back.
 - **DSQL error handling** (`src/dsql.rs`, module `faults`, 17 tests besides
   the black holes, run with
   `--features dsql`, no cluster). The real `DsqlStore` and tokio-postgres

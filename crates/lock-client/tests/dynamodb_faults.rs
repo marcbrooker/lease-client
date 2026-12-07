@@ -46,14 +46,39 @@ type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
 /// Serves DynamoDB requests on a local port; `handler` gets the operation
 /// (`PutItem`, `GetItem`, `TransactWriteItems`) and the request body.
 async fn fake_dynamodb(handler: Handler) -> u16 {
+    fake_dynamodb_counted(handler).await.0
+}
+
+/// `fake_dynamodb`, with a count of the connections open: accepted and not
+/// yet closed by the client. A stalled endpoint keeps reading, and
+/// discarding, until the client closes, so this counts what the client
+/// leaves open.
+async fn fake_dynamodb_counted(handler: Handler) -> (u16, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let open = Arc::new(AtomicUsize::new(0));
+    let o = open.clone();
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            tokio::spawn(serve(sock, handler.clone()));
+            o.fetch_add(1, Ordering::SeqCst);
+            let (h, o) = (handler.clone(), o.clone());
+            tokio::spawn(async move {
+                serve(sock, h).await;
+                o.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     });
-    port
+    (port, open)
+}
+
+/// Reads and discards until the client closes the connection.
+async fn silent_until_closed(sock: &mut TcpStream) {
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = sock.read(&mut buf).await {
+        if n == 0 {
+            return;
+        }
+    }
 }
 
 async fn serve(mut sock: TcpStream, handler: Handler) {
@@ -108,16 +133,14 @@ async fn serve(mut sock: TcpStream, handler: Handler) {
             }
             Reply::Drop => return,
             Reply::Hang => {
-                let _keep_open = sock;
-                std::future::pending::<()>().await;
+                silent_until_closed(&mut sock).await;
                 return;
             }
             Reply::HangAfterHead => {
                 let head = "HTTP/1.1 200 X\r\ncontent-type: application/x-amz-json-1.0\r\n\
                             content-length: 100\r\n\r\n";
                 let _ = sock.write_all(head.as_bytes()).await;
-                let _keep_open = sock;
-                std::future::pending::<()>().await;
+                silent_until_closed(&mut sock).await;
                 return;
             }
         };
@@ -1158,7 +1181,10 @@ async fn every_call_returns_when_the_endpoint_stalls_at_any_attempt() {
                 let stall = Arc::new(Mutex::new(Some((attempt, phase))));
                 let seen = Arc::new(AtomicUsize::new(0));
                 let (st, sn) = (stall.clone(), seen.clone());
-                let port = fake_dynamodb(handler(move |_, _| {
+                let tasks = tokio::runtime::Handle::current()
+                    .metrics()
+                    .num_alive_tasks();
+                let (port, open) = fake_dynamodb_counted(handler(move |_, _| {
                     let n = sn.fetch_add(1, Ordering::SeqCst) + 1;
                     let mut st = st.lock().unwrap();
                     match st.take() {
@@ -1193,6 +1219,24 @@ async fn every_call_returns_when_the_endpoint_stalls_at_any_attempt() {
                 assert!(
                     !again.starts_with("Err") && !again.starts_with("Unknown"),
                     "{c:?} after a stall at attempt {attempt}: {again}"
+                );
+                // Nothing left: once the store is dropped, no connection
+                // stays open and no task of its own runs (+1: the endpoint's
+                // accept loop, started after `tasks` was read).
+                drop(s);
+                let metrics = tokio::runtime::Handle::current().metrics();
+                let mut left = (usize::MAX, usize::MAX);
+                for _ in 0..100 {
+                    left = (open.load(Ordering::SeqCst), metrics.num_alive_tasks());
+                    if left.0 == 0 && left.1 <= tasks + 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(
+                    left.0 == 0 && left.1 <= tasks + 1,
+                    "{c:?}, stall at attempt {attempt}: after the store was dropped, \
+                     (connections open, tasks alive) = {left:?}, tasks before {tasks}"
                 );
                 swept += 1;
             }

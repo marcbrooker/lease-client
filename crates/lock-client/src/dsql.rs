@@ -2051,8 +2051,8 @@ mod faults {
     /// limits so a sweep runs in seconds.
     async fn stalling_store(
         script: impl Fn(&str, bool) -> Answer + Send + Sync + 'static,
-    ) -> (DsqlStore, fake_pg::Stall, fake_pg::Stall) {
-        let (port, _, (stall, read)) = fake_pg::start_with_stall(Arc::new(script)).await;
+    ) -> (DsqlStore, fake_pg::Stall, fake_pg::Stall, fake_pg::Open) {
+        let (port, _, (stall, read), open) = fake_pg::start_with_stall(Arc::new(script)).await;
         let sdk = SdkConfig::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
             .build();
@@ -2077,7 +2077,27 @@ mod faults {
                 Ok(PgConn::spawn(client, conn))
             })
         }));
-        (s, stall, read)
+        (s, stall, read, open)
+    }
+
+    /// Fails unless the store, once dropped, leaves no connection open at
+    /// the server and no task of its own running (issue #17's class).
+    async fn assert_nothing_left(s: DsqlStore, open: &fake_pg::Open, tasks: usize, ctx: &str) {
+        use std::sync::atomic::Ordering::SeqCst;
+        drop(s);
+        let metrics = tokio::runtime::Handle::current().metrics();
+        for _ in 0..50 {
+            if open.load(SeqCst) == 0 && metrics.num_alive_tasks() <= tasks {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "{ctx}: after the store was dropped, {} connections open at the server, {} tasks \
+             alive (before: {tasks})",
+            open.load(SeqCst),
+            metrics.num_alive_tasks()
+        );
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2123,12 +2143,19 @@ mod faults {
         let mut swept = 0;
         for c in [Call::Read, Call::Insert, Call::Update, Call::Fenced] {
             // How many messages the call takes on a fresh connection.
-            let (s, _, read) = stalling_store(script).await;
+            let (s, _, read, open) = stalling_store(script).await;
+            let tasks = tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks();
             let ok = call(&s, c).await;
             let messages = read.load(SeqCst);
+            assert_nothing_left(s, &open, tasks, &format!("{c:?}")).await;
             assert!(messages > 1, "{c:?}: {messages} messages");
             for k in 0..messages {
-                let (s, stall, _) = stalling_store(script).await;
+                let (s, stall, _, open) = stalling_store(script).await;
+                let tasks = tokio::runtime::Handle::current()
+                    .metrics()
+                    .num_alive_tasks();
                 stall.store(k, SeqCst);
                 let start = tokio::time::Instant::now();
                 // The limits: 300 ms for the slot, 500 ms to connect, 500 ms
@@ -2153,6 +2180,7 @@ mod faults {
                     again, ok,
                     "{c:?} after a stall at message {k}: the store did not recover"
                 );
+                assert_nothing_left(s, &open, tasks, &format!("{c:?}, stall at message {k}")).await;
                 swept += 1;
             }
         }

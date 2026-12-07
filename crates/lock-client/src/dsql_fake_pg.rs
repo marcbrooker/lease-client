@@ -66,8 +66,23 @@ pub type Script = Arc<dyn Fn(&str, bool) -> Answer + Send + Sync>;
 pub type Log = Arc<Mutex<Vec<String>>>;
 
 pub async fn start(script: Script) -> (u16, Log) {
-    let (port, log, _) = start_with_stall(script).await;
+    let (port, log, _, _) = start_with_stall(script).await;
     (port, log)
+}
+
+/// Connections the server has open: accepted and not yet closed by the
+/// client. A silent server keeps reading, and discarding, until the client
+/// closes, so this counts what the client leaves open.
+pub type Open = Arc<std::sync::atomic::AtomicUsize>;
+
+/// Reads and discards until the client closes the connection.
+async fn silent_until_closed(sock: &mut TcpStream) {
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = sock.read(&mut buf).await {
+        if n == 0 {
+            return;
+        }
+    }
 }
 
 /// How many more messages the server reads, over all its connections,
@@ -78,24 +93,31 @@ pub type Stall = Arc<std::sync::atomic::AtomicUsize>;
 
 /// `start`, with a `Stall` the test sets to make the server go silent
 /// after a given number of messages, and a count of the messages it read.
-pub async fn start_with_stall(script: Script) -> (u16, Log, (Stall, Stall)) {
+pub async fn start_with_stall(script: Script) -> (u16, Log, (Stall, Stall), Open) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let log: Log = Arc::default();
     let stall: Stall = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
     let read: Stall = Arc::default();
-    let (l, st, rd) = (log.clone(), stall.clone(), read.clone());
+    let open: Open = Arc::default();
+    let (l, st, rd, op) = (log.clone(), stall.clone(), read.clone(), open.clone());
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            tokio::spawn(conn(
-                sock,
+            op.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (script, l, st, rd, op) = (
                 script.clone(),
                 l.clone(),
-                (st.clone(), rd.clone()),
-            ));
+                st.clone(),
+                rd.clone(),
+                op.clone(),
+            );
+            tokio::spawn(async move {
+                conn(sock, script, l, (st, rd)).await;
+                op.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            });
         }
     });
-    (port, log, (stall, read))
+    (port, log, (stall, read), open)
 }
 
 /// Counts one message read; true if the server must go silent now.
@@ -218,8 +240,7 @@ async fn conn(mut sock: TcpStream, script: Script, log: Log, stall: (Stall, Stal
         return;
     }
     if stalls(&stall) {
-        let _open = sock;
-        return std::future::pending().await;
+        return silent_until_closed(&mut sock).await;
     }
     let mut out = msg(b'R', &0i32.to_be_bytes());
     out.extend(msg(b'Z', b"I"));
@@ -241,8 +262,7 @@ async fn conn(mut sock: TcpStream, script: Script, log: Log, stall: (Stall, Stal
             return;
         }
         if stalls(&stall) {
-            let _open = sock;
-            return std::future::pending().await;
+            return silent_until_closed(&mut sock).await;
         }
         let mut out = vec![];
         match kind {
@@ -289,7 +309,7 @@ async fn conn(mut sock: TcpStream, script: Script, log: Log, stall: (Stall, Stal
                         failed = true;
                     }
                     Answer::Drop => return,
-                    Answer::Hang => std::future::pending::<()>().await,
+                    Answer::Hang => return silent_until_closed(&mut sock).await,
                 }
             }
             b'C' if !failed => out.extend(msg(b'3', &[])),
@@ -306,7 +326,7 @@ async fn conn(mut sock: TcpStream, script: Script, log: Log, stall: (Stall, Stal
                 log.lock().unwrap().push(q.clone());
                 match script(&q, false) {
                     Answer::Drop => return,
-                    Answer::Hang => std::future::pending::<()>().await,
+                    Answer::Hang => return silent_until_closed(&mut sock).await,
                     Answer::Error(code) => {
                         out.extend(error(code));
                         in_tx = false;
