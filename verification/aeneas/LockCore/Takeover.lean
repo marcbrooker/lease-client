@@ -374,6 +374,55 @@ theorem takeover_entry (cfg : Config) (me d : Std.U64) (prev : Option Observatio
   · exact Or.inr ⟨f, cur, r, rfl⟩
   · left; simp only [outOf, Inv, T, true_and]; omega
 
+/-- A record written by another client is not this attempt's own write. -/
+theorem own_write_other (me : Std.U64) (r : Record) (cur : Sent) (p : Option Sent)
+    (h : r.owner ≠ me) : own_write me r cur p = ok none := by
+  unfold own_write written_by
+  cases p <;> simp [h]
+
+/-- A takeover write answered `Unknown` before the deadline is resolved by a
+read; nothing else happens. -/
+theorem takeover_cas_unknown (cfg : Config) (me d f : Std.U64) (cur : Sent) (p : Option Sent)
+    (now nonce : Std.U64) (hd : now.val ≤ d.val) :
+    step cfg me (.Writing d f cur p) .CasUnknown now nonce =
+      ok (.Resolving d f cur p, .Read) := by
+  have : ¬ now > d := by scalar_tac
+  simp [step, this]
+
+/-- **A takeover write answered `Unknown` costs at most one more lease
+(spec P9; issue #6).** When the read that resolves it finds the crashed
+holder's record unchanged (the write did not land), the waiter starts the
+takeover again, as `takeover_entry` does, from an observation made at the
+read's answer `now`: it writes at once, or enters `Inv`, and with
+`takeover_path` acquires by `now + lease + 2 * rpc`. The write it gave up on
+stays pending, so if it lands later it is still recognised. So each
+`Unknown` that did not land adds at most one lease and three answers to the
+takeover. -/
+theorem takeover_unknown (cfg : Config) (me d f : Std.U64) (cur : Sent) (p : Option Sent)
+    (rec : Record) (rpc : Nat) (now nonce : Std.U64)
+    (hpoll : 1 ≤ cfg.poll.val) (hrrel : rec.released = false) (hown : rec.owner ≠ me)
+    (hroom : rec.version.val < U64.max) (hd : now.val + cfg.lease.val + rpc ≤ d.val) :
+    step cfg me (.Resolving d f cur p) (.ReadDone (some rec)) now nonce ⦃ res =>
+      ∃ o : Observation, o.at = now ∧ Frozen cfg me d rec o rpc ∧
+        (Inv cfg d o (some cur) rpc res.1 (outOf res.2 now.val) ∨
+          ∃ f' cur' r, res = (.Writing d f' cur' (some cur), .Cas (some rec.version) r)) ⦄ := by
+  unfold step
+  simp only [own_write_other me rec cur p hown, bind_ok]
+  progress with observe_some as ⟨o, hov, hor, hoat⟩
+  have hoat' : o.at = now := by
+    rcases hoat with h | ⟨q, hq, -, -⟩
+    · exact h
+    · simp at hq
+  have hf : Frozen cfg me d rec o rpc :=
+    ⟨hpoll, hov, by rw [hor, hrrel], hrrel, hown, hroom, by rw [hoat']; omega⟩
+  apply WP.spec_mono (decide_frozen cfg me d o (some cur) now nonce rec.version hpoll hov
+    (by rw [hor, hrrel]) hroom (by rw [hoat']; omega) (by omega))
+  intro res hres
+  refine ⟨o, hoat', hf, ?_⟩
+  rcases hres with ⟨hT, f, cur, r, rfl⟩ | ⟨hT, w, rfl, hw1, hw2⟩
+  · exact Or.inr ⟨f, cur, r, rfl⟩
+  · left; simp only [outOf, Inv, T, true_and]; rw [hoat'] at *; omega
+
 end Takeover
 
 end LockCore

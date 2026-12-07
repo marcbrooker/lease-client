@@ -336,6 +336,28 @@ two `rpc_timeout`s more than the bound stated above. The simulation's crash
 scenario has every answer well inside `rpc_timeout`, so it does not reach
 that case. The stated bound has not been revised.
 
+**With faults.** The bound above assumes every write succeeds. Two
+theorems cover the faults the store can add:
+
+- *An `Unknown` takeover write that did not land costs one more lease*
+  (`takeover_cas_unknown`, `takeover_unknown`). The core resolves it with a
+  read; if that read finds the crashed holder's record unchanged, the waiter
+  starts the takeover again from an observation made at the read's answer,
+  and so acquires within `lease + 2 * rpc` of it. The write stays pending,
+  so it is recognised if it lands later. With `k` such writes the takeover
+  takes up to `(k + 1) * (lease + 3 * rpc)` after the first observation:
+  each one waits out a lease again (issue #6; keeping the observation
+  across the write would remove that cost).
+- *A store that comes back in time is seen* (`store_back_seen`,
+  `LockCore/Liveness.lean`). While reads fail, the driver retries them at the
+  times `retry_at` gives (`retry_at_spec`). If the store answers every read
+  sent from time `b` on, and `b + 2 * rpc` is at most the deadline (the end
+  of the hold window while a heartbeat is resolved, or an acquisition's
+  deadline), a read is sent at or after `b` that is answered by the
+  deadline. So a holder whose store comes back two answers before its hold
+  window ends resolves its heartbeat in time (issue #20), and a waiter's
+  acquisition sees a store that comes back before its deadline.
+
 The driver's conversion of its `Duration`s to milliseconds, the driver
 answering within `rpc_timeout` and waking the core on time, and the step
 from local to real time are tested, not proved.

@@ -590,6 +590,12 @@ Separately:
   the record gets it there (`takeover_entry`). Measured from the crash,
   this composes to more than spec P9's stated bound in the worst case; see
   the spec.
+- **Progress with faults** (`LockCore/Takeover.lean`,
+  `LockCore/Liveness.lean`). A takeover write answered `Unknown` that did not
+  land costs the waiter one more lease, no more (`takeover_unknown`). And a
+  store that answers again from time `b` is seen before a deadline at least
+  two answers after `b`: the driver's retries, as `retry_at` times them,
+  send a read in time (`store_back_seen`). Spec P9, "With faults".
 - **The core's configuration** (`config_spec`). `lock_core::config`, which
   `Config::core` uses, keeps the lease it is given, takes the hold window
   from `hold_window` (so it is below the lease), and sets the poll interval

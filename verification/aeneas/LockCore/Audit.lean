@@ -6,6 +6,7 @@ Axiom audit. `scripts/verify-aeneas.sh` fails if any theorem below depends on
 import LockCore.Proofs
 import LockCore.Clocks
 import LockCore.Takeover
+import LockCore.Liveness
 
 #print axioms LockCore.step_spec
 #print axioms LockCore.step_release_spec
@@ -35,3 +36,6 @@ import LockCore.Takeover
 #print axioms LockCore.settle_sound
 #print axioms LockCore.cas_outcome_spec
 #print axioms LockCore.cas_outcome_sound
+#print axioms LockCore.Takeover.takeover_unknown
+#print axioms LockCore.Takeover.takeover_cas_unknown
+#print axioms LockCore.Liveness.store_back_seen
