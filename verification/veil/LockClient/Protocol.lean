@@ -150,7 +150,7 @@ function fbFence : client → Nat   -- fence the snapshot checked
 -- Ghost state for properties.
 individual resFence : Nat          -- fence of the last committed fenced write
 individual resBad : Bool           -- a fenced write committed with a smaller fence (P3)
-individual fenceDecreased : Bool   -- the store's fence went down (P2)
+individual fenceDecreased : Bool   -- the store's fence went down, or an acquisition did not raise it (P2)
 individual lostWrongly : Bool      -- a client gave up a lock it could know it holds (P5)
 
 #gen_state
@@ -273,6 +273,9 @@ procedure applyWrite (c : client) (k : wk) (expect fence nonce : Nat) {
   if sVer = expect then
     if fence < sFence then
       fenceDecreased := true
+    if k = acq then
+      if fence ≤ sFence then
+        fenceDecreased := true
     sVer := expect + 1
     sOwner := c
     sFence := fence
@@ -715,7 +718,8 @@ ghost relation valid (c : client) := holds c ∧ now ≤ stamp c + holdMax
 -- only so run 9 can check the fence properties with timing broken.
 safety [mutual_exclusion] checkMutex → (valid C ∧ valid D → C = D)
 
--- P2: the store's fence never decreases.
+-- P2: the store's fence never decreases, and every acquisition raises it
+-- strictly, so a later session's fence is larger than every earlier one's.
 safety [fence_monotonic] ¬ fenceDecreased
 
 -- P3: fenced writes commit in non-decreasing fence order.

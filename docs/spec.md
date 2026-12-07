@@ -198,6 +198,11 @@ they are getting, and the one most likely to fail in production, because A3
 If session S2 acquires the lock after session S1 did, then
 `S2.fence > S1.fence`. The store's `fence` never decreases.
 
+Both parts are in the model's `fence_monotonic`: no applied write lowers the
+store's fence, and an applied acquisition writes a fence larger than the
+store's. The store's fence after an acquisition is that session's fence, so
+a later session's fence is larger than every earlier one's.
+
 This holds with no timing assumptions, for any interleaving, crash, pause or
 duplicate delivery. It needs only A5 (linearizable `cas`) and A7 (no
 deletes). Proved at every size with kernel-checked proofs, and along every

@@ -362,6 +362,14 @@ MUTANTS = [
     ),
     *FIELD_MUTANTS,
     Mutant(
+        "acquire-reuses-fence",
+        "an acquisition writes the expected version as its fence, not one more (P2's strict part)",
+        "veil", MODEL,
+        "  sendWrite c acq (obsVer c) (obsVer c + 1)",
+        "  sendWrite c acq (obsVer c) (obsVer c)",
+        ["fence_monotonic"],
+    ),
+    Mutant(
         "heartbeat-wrong-fence",
         "a heartbeat carries a fence other than its session's (P4)",
         "veil", MODEL,

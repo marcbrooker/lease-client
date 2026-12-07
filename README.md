@@ -725,6 +725,7 @@ to fail:
 | `guard-carries-version` | `fence()` of a holder returns the record's version | `fence_spec` |
 | `guard-none-while-resolving` | `fence()` is `None` while a heartbeat is resolved | `fence_spec` |
 | `heartbeat-wrong-fence` | send a heartbeat with another session's fence (Veil model) | `owner_only`, model check 1 |
+| `acquire-reuses-fence` | an acquisition writes the expected version as its fence, so the fence does not grow (Veil model) | `fence_monotonic` |
 
 **Every field of what the core sends is pinned.** Issue #4 showed that a
 field the proofs never mention can be changed freely: no theorem

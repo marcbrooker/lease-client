@@ -37,7 +37,7 @@ those clocks is argued, not mechanised.
 | Spec | Model property |
 |---|---|
 | P1 mutual exclusion | `mutual_exclusion`: no two clients hold a lease they judge valid |
-| P2 fence monotonicity | `fence_monotonic`: the store's fence never decreases |
+| P2 fence monotonicity | `fence_monotonic`: the store's fence never decreases, and an applied acquisition raises it strictly |
 | P3 fenced effects ordered | `fenced_ordered`: committed fenced writes have non-decreasing fences |
 | P4 only the owner renews or releases | `owner_only`: a heartbeat or release write the store would apply is by the client the store names, at its fence |
 | P5 no spurious loss | `no_spurious_loss`: a client never concludes from a `Conflict` that it lost a lock held by a write it still tracks (narrowed on 2026-11-24, see below) |
