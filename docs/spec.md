@@ -300,7 +300,9 @@ on ρ (`Config`).
 
 If the holder crashes and a single waiter keeps trying, the waiter acquires
 the lock within `lease * (1+ρ)/(1-ρ) + poll_interval + 2 * rpc_timeout` of
-local time, assuming the store answers within `rpc_timeout`. This is stated as
+real time after the crash, assuming the store answers within `rpc_timeout`.
+The simulation checks it in real time; the proof below is in the waiter's
+local time. This is stated as
 a bounded-time property so that it is a safety property and can be checked
 without fairness. The client polls once per `heartbeat_period`, so that is its
 `poll_interval`; `a_waiter_takes_over_within_p9_after_a_holder_crash` tests
@@ -330,9 +332,11 @@ That is measured from the waiter's observation, not from the crash. The
 first read that returns the final record is sent up to `poll` after the
 crash (up to `poll + rpc` if a read was in flight then, answered with the
 record from before the holder's last heartbeat) and answered up to `rpc`
-later. Composing gives up to `lease + poll + 3 * rpc` of local time after
-the crash (`lease + poll + 4 * rpc` with a read in flight), which is one or
-two `rpc_timeout`s more than the bound stated above. The simulation's crash
+later. Composing gives up to `lease + poll + 3 * rpc` of the waiter's local
+time after the crash (`lease + poll + 4 * rpc` with a read in flight). By
+A1 that is at most `(lease + poll + 3 * rpc) / (1-ρ)` of real time. Unless
+`ρ * lease` is larger than about one `rpc`, this is one or two
+`rpc_timeout`s more than the real-time bound stated above. The simulation's crash
 scenario has every answer well inside `rpc_timeout`, so it does not reach
 that case. The stated bound has not been revised.
 
@@ -390,7 +394,7 @@ or anywhere else in the documentation.
 | A store that is back is seen | a read answered by the deadline `d`, if every read from `b` on is answered and `b + 2r ≤ d` | reads fail before `b` | A: `store_back_seen`; T: simulation liveness check |
 | A holder keeps its lease through an outage | the heartbeat is resolved before the hold window ends, if the store answers from `b` with `b + 2r ≤ lease start + H` | reads and writes fail before `b` | A: `store_back_seen`, `give_up_at_spec`; T: `a_store_back_before_the_lease_runs_out_keeps_the_lease` |
 | Heartbeats keep their period | the next is at most `p` after the last was sent, a period after an overdue one, never in a burst | any | A: `first_heartbeat_spec`, `next_heartbeat_spec`; T: `heartbeat_schedule.rs` |
-| Takeover after a crash (P9) | `obs + L + 2r` from the waiter's first observation of the final record; `L(1+ρ)/(1-ρ) + p + 2r` real time as stated | none: every read and write answered within `r` | A: `takeover_path`, `takeover_entry`; T: crash scenario |
+| Takeover after a crash (P9) | `obs + L + 2r` of the waiter's local time from its first observation of the final record (proved); `L(1+ρ)/(1-ρ) + p + 2r` of real time from the crash (as stated in P9, simulated) | none: every read and write answered within `r` | A: `takeover_path`, `takeover_entry`; T: crash scenario |
 | Takeover with `Unknown` writes | `(k + 1)(L + 3r)` after the first observation, for `k` takeover writes answered `Unknown` that did not land | `k` lost write replies | A: `takeover_unknown`, `takeover_cas_unknown` |
 | A heartbeat stops being resolved | at the end of the hold window (`Expired` or `NotReleased`) | any | A: `step_release_spec`, `give_up_at_spec` |
 | `release` returns | within `r` if no heartbeat is out, else by the end of the hold window plus `r` | any | A: `step_release_spec`; T: `release_hang.rs`, `black_hole_release_returns` |
