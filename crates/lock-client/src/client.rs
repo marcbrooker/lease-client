@@ -481,7 +481,15 @@ impl RetryBudget {
         d
     }
 
+    /// `base` doubled for each earlier failure in the streak, and whether
+    /// a token is left. `lock_core::retry_delay` caps it.
+    fn doubled(&self, base: u64) -> (u64, bool) {
+        let doublings = self.streak.saturating_sub(1).min(32);
+        (base.saturating_mul(1u64 << doublings), self.tokens >= 1.0)
+    }
+
     /// `delay` without spending a token.
+    #[cfg(test)]
     fn next_delay(&self, base: u64, cap: u64) -> u64 {
         if self.tokens < 1.0 {
             return cap;
@@ -568,41 +576,23 @@ impl<S: Store> Driver<S> {
     /// retry token (issue #23).
     async fn backoff(&self, deadline: Option<u64>) {
         let base = ms_floor("retry_backoff", self.cfg.retry_backoff).unwrap_or(u64::MAX);
-        let cap = self.core.poll;
-        let (delay, streak) = {
+        let ((doubled, has_token), streak) = {
             let r = self.retries.lock().unwrap();
-            (r.next_delay(base, cap), r.streak)
+            (r.doubled(base), r.streak)
         };
+        let delay = lock_core::retry_delay(self.core, doubled, has_token);
         // Equal jitter: half the delay, plus up to the other half, differing
         // between clients, so clients that failed together do not retry
         // together.
         let backoff = (delay / 2 + self.spread(delay - delay / 2, streak as u64)).max(1);
         let now = self.now();
         let rpc = ms_ceil("rpc_timeout", self.cfg.rpc_timeout).unwrap_or(u64::MAX);
-        let until = match deadline {
-            None => Some(now.saturating_add(backoff)),
-            Some(d) if now > d => return,
-            Some(d) => {
-                let last = d.saturating_sub(rpc);
-                let at = now.saturating_add(backoff);
-                if at <= last {
-                    Some(at)
-                } else if now < last {
-                    Some(last)
-                } else if at <= d {
-                    Some(at)
-                } else {
-                    None
-                }
-            }
-        };
-        let until = match until {
-            Some(t) => {
+        let until = match lock_core::retry_at(now, backoff, deadline, rpc) {
+            lock_core::Retry::At(t) => {
                 self.retries.lock().unwrap().spend();
                 t
             }
-            // Waking 1 ms past the deadline lets the core give up then.
-            None => deadline.unwrap_or(now).saturating_add(1),
+            lock_core::Retry::GiveUp(t) => t,
         };
         if until > now {
             self.clock.sleep_until(until).await;
@@ -672,29 +662,14 @@ impl<S: Store> Driver<S> {
             let (s2, cmd) = self.step(s, ev);
             s = s2;
             on_state(s);
-            match self.perform(key, cmd, give_up_at(self.core, s)).await? {
+            match self
+                .perform(key, cmd, lock_core::give_up_at(self.core, s))
+                .await?
+            {
                 Some(next) => ev = next,
                 None => return Ok((s, cmd)),
             }
         }
-    }
-}
-
-/// The last local time at which the core in state `s` will still issue a
-/// request: an acquisition's deadline, or the end of the lease while a
-/// heartbeat is unresolved. Retry backoff never sleeps past
-/// it. The core enforces the limit itself; this only keeps the driver from
-/// waiting longer than it needs to.
-fn give_up_at(core: lock_core::Config, s: State) -> Option<u64> {
-    match s {
-        State::Reading { deadline, .. }
-        | State::Waiting { deadline, .. }
-        | State::Writing { deadline, .. }
-        | State::Resolving { deadline, .. } => Some(deadline),
-        State::Renewing { lease_start, .. } | State::RenewResolving { lease_start, .. } => {
-            Some(lease_start.saturating_add(core.hold))
-        }
-        _ => None,
     }
 }
 
@@ -1195,15 +1170,14 @@ async fn holder_task<S: Store>(
     // not now: the acquire's answer (up to rpc_timeout later, or later still
     // if it was resolved by reads) must not push the first heartbeat past
     // the point the config rule allows for. A lease that is already old
-    // heartbeats at once.
-    let since_start = lock_core::lease_start(s)
-        .map(|start| driver.now().saturating_sub(start))
-        .unwrap_or(0);
-    let mut next_beat = Instant::now()
-        + driver
-            .cfg
-            .heartbeat_period
-            .saturating_sub(Duration::from_millis(since_start));
+    // heartbeats at once. Times are on the client's clock, in
+    // milliseconds; `lock_core::first_heartbeat` and `next_heartbeat` decide
+    // them (proved in Lean).
+    let now = driver.now();
+    let mut next_beat = match lock_core::lease_start(s) {
+        Some(start) => lock_core::first_heartbeat(driver.core, start, now),
+        None => now.saturating_add(driver.core.poll),
+    };
     let mut reply: Option<ReleaseReply> = None;
     let mut closed = false;
     let result: Result<Command, Error> = 'session: loop {
@@ -1214,20 +1188,15 @@ async fn holder_task<S: Store>(
         // the release while it is out.
         // Overdue: the slot passed while an earlier heartbeat was being
         // resolved.
-        let overdue = Instant::now() > next_beat;
+        let overdue = driver.now() > next_beat;
         let mut ev = tokio::select! {
             biased;
-            _ = rt::sleep_until(next_beat) => {
+            _ = rt::sleep_until(driver.clock.real_instant(next_beat)) => {
                 // Heartbeats missed while an earlier one was being
                 // resolved are not made up in a burst: an overdue one goes
                 // out now, and the next a period from now (issue #21).
                 // Otherwise the schedule keeps its slots.
-                let period = driver.cfg.heartbeat_period;
-                next_beat += period;
-                let now = Instant::now();
-                if overdue || next_beat <= now {
-                    next_beat = now + period;
-                }
+                next_beat = lock_core::next_heartbeat(driver.core, next_beat, driver.now(), overdue);
                 Event::Renew
             }
             req = release_rx.recv() => match req {
@@ -1250,7 +1219,7 @@ async fn holder_task<S: Store>(
             let (s2, cmd) = driver.step(s, ev);
             s = s2;
             shared.set(s);
-            let perform = driver.perform(&key, cmd, give_up_at(driver.core, s));
+            let perform = driver.perform(&key, cmd, lock_core::give_up_at(driver.core, s));
             tokio::pin!(perform);
             let next = loop {
                 // `biased` as above: a finished request is handled first.

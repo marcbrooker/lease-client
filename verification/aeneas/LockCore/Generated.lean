@@ -1013,4 +1013,130 @@ def fence (s : State) : Result (Option Std.U64) := do
   | State.RenewResolving fence1 _ _ _ _ _ => ok (some fence1)
   | State.Releasing => ok none
 
+/-- [lock_core::add_sat]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1053:0-1059:1 -/
+def add_sat (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  let i ← core.num.U64.MAX - b
+  if a <= i
+  then a + b
+  else ok core.num.U64.MAX
+
+/-- [lock_core::sub_sat]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1064:0-1070:1 -/
+def sub_sat (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  if a >= b
+  then a - b
+  else ok 0#u64
+
+/-- [lock_core::give_up_at]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1078:0-1089:1
+    Visibility: public -/
+def give_up_at (cfg : Config) (s : State) : Result (Option Std.U64) := do
+  match s with
+  | State.Idle => ok none
+  | State.Reading deadline _ _ => ok (some deadline)
+  | State.Waiting deadline _ _ => ok (some deadline)
+  | State.Writing deadline _ _ _ => ok (some deadline)
+  | State.Resolving deadline _ _ _ => ok (some deadline)
+  | State.Holding _ _ _ _ => ok none
+  | State.Renewing _ _ lease_start1 _ _ _ =>
+    let i ← add_sat lease_start1 cfg.hold
+    ok (some i)
+  | State.RenewResolving _ _ lease_start1 _ _ _ =>
+    let i ← add_sat lease_start1 cfg.hold
+    ok (some i)
+  | State.Releasing => ok none
+
+/-- [lock_core::retry_delay]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1095:0-1101:1
+    Visibility: public -/
+def retry_delay
+  (cfg : Config) (doubled : Std.U64) (has_token : Bool) : Result Std.U64 := do
+  if has_token
+  then if doubled > cfg.poll
+       then ok cfg.poll
+       else ok doubled
+  else ok cfg.poll
+
+/-- [lock_core::Retry]
+    Source: 'crates/lock-core/src/lib.rs', lines 1107:0-1113:1
+    Visibility: public -/
+@[discriminant isize]
+inductive Retry where
+| At : Std.U64 → Retry
+| GiveUp : Std.U64 → Retry
+
+/-- [lock_core::{impl core::clone::Clone for lock_core::Retry}::clone]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1105:9-1105:14
+    Visibility: public -/
+def Retry.Insts.CoreCloneClone.clone (self : Retry) : Result Retry := do
+  ok self
+
+/-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Retry}]
+    Source: 'crates/lock-core/src/lib.rs', lines 1105:9-1105:14 -/
+@[reducible]
+def Retry.Insts.CoreCloneClone : core.clone.Clone Retry := {
+  clone := Retry.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Retry}]
+    Source: 'crates/lock-core/src/lib.rs', lines 1105:16-1105:20 -/
+@[reducible]
+def Retry.Insts.CoreMarkerCopy : core.marker.Copy Retry := {
+  cloneInst := Retry.Insts.CoreCloneClone
+}
+
+/-- [lock_core::retry_at]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1123:0-1144:1
+    Visibility: public -/
+def retry_at
+  (now : Std.U64) (delay : Std.U64) (deadline : Option Std.U64) (rpc : Std.U64)
+  :
+  Result Retry
+  := do
+  let «at» ← add_sat now delay
+  match deadline with
+  | none => ok (Retry.At «at»)
+  | some d =>
+    if now > d
+    then ok (Retry.GiveUp now)
+    else
+      let last ← sub_sat d rpc
+      if «at» <= last
+      then ok (Retry.At «at»)
+      else
+        if now < last
+        then ok (Retry.At last)
+        else
+          if «at» <= d
+          then ok (Retry.At «at»)
+          else let i ← add_sat d 1#u64
+               ok (Retry.GiveUp i)
+
+/-- [lock_core::first_heartbeat]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1149:0-1156:1
+    Visibility: public -/
+def first_heartbeat
+  (cfg : Config) (lease_start1 : Std.U64) (now : Std.U64) :
+  Result Std.U64
+  := do
+  let due ← add_sat lease_start1 cfg.poll
+  if due > now
+  then ok due
+  else ok now
+
+/-- [lock_core::next_heartbeat]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1164:0-1171:1
+    Visibility: public -/
+def next_heartbeat
+  (cfg : Config) (slot : Std.U64) (now : Std.U64) (overdue : Bool) :
+  Result Std.U64
+  := do
+  let next ← add_sat slot cfg.poll
+  if overdue
+  then add_sat now cfg.poll
+  else if next <= now
+       then add_sat now cfg.poll
+       else ok next
+
 end LockCore

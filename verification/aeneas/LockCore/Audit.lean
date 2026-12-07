@@ -11,6 +11,11 @@ import LockCore.Takeover
 #print axioms LockCore.step_release_spec
 #print axioms LockCore.step_release_asked
 #print axioms LockCore.fence_spec
+#print axioms LockCore.give_up_at_spec
+#print axioms LockCore.retry_delay_spec
+#print axioms LockCore.retry_at_spec
+#print axioms LockCore.first_heartbeat_spec
+#print axioms LockCore.next_heartbeat_spec
 #print axioms LockCore.step_sleep_polls
 #print axioms LockCore.waiting_wake_polls
 #print axioms LockCore.Takeover.takeover_step

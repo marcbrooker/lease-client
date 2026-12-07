@@ -1134,4 +1134,174 @@ theorem fence_spec (s : State) :
   unfold fence
   cases s <;> simp
 
+/-! ### Timing: when the driver acts
+
+The driver keeps the clocks and the retry budget; these functions decide
+the times. Issues #14, #20, #21 and #23 were in this code while it was the
+driver's, where no proof reached it. -/
+
+/-- `scalar_tac`, after unfolding `u64::MAX`. -/
+macro "sat_tac" : tactic =>
+  `(tactic| ((try simp only [core.num.U64.MAX, U64.rMax, U64.max_eq] at *) <;> scalar_tac))
+
+@[progress]
+theorem add_sat_spec (a b : Std.U64) :
+    add_sat a b ⦃ r => r.val = min (a.val + b.val) U64.max ⦄ := by
+  unfold add_sat
+  progress as ⟨i, hi⟩
+  · sat_tac
+  split
+  · have : a.val + b.val ≤ U64.max := by sat_tac
+    progress as ⟨r, hr⟩
+    rw [hr, Nat.min_eq_left this]
+  · simp only [WP.spec_ok]
+    sat_tac
+
+@[progress]
+theorem sub_sat_spec (a b : Std.U64) : sub_sat a b ⦃ r => r.val = a.val - b.val ⦄ := by
+  unfold sub_sat
+  split
+  · progress as ⟨r, hr⟩
+    sat_tac
+  · simp only [WP.spec_ok]
+    sat_tac
+
+/-- A retry waits at most the heartbeat period (issue #14), and the full
+period once the budget has no token. -/
+theorem retry_delay_spec (cfg : Config) (doubled : Std.U64) (has_token : Bool) :
+    retry_delay cfg doubled has_token ⦃ r =>
+      r.val ≤ cfg.poll.val ∧
+      (has_token = false → r = cfg.poll) ∧
+      (has_token = true → doubled.val ≤ cfg.poll.val → r = doubled) ⦄ := by
+  unfold retry_delay
+  cases has_token
+  · simp
+  · simp only [↓reduceIte]
+    split
+    · simp only [WP.spec_ok]
+      refine ⟨le_rfl, by simp, fun h => ?_⟩
+      sat_tac
+    · simp only [WP.spec_ok]
+      refine ⟨by sat_tac, by simp, fun _ _ => trivial⟩
+
+/-- The first heartbeat of a lease goes a period after its start, or at
+once if that has passed. -/
+theorem first_heartbeat_spec (cfg : Config) (l now : Std.U64) :
+    first_heartbeat cfg l now ⦃ r =>
+      r.val = max (min (l.val + cfg.poll.val) U64.max) now.val ⦄ := by
+  unfold first_heartbeat
+  progress as ⟨due, hd⟩
+  split
+  · simp only [WP.spec_ok]; sat_tac
+  · simp only [WP.spec_ok]; sat_tac
+
+/-- The heartbeat after one sent at `now`, which was due at `slot`: a
+period after `now` if that one was overdue (issue #21), and otherwise the
+next slot if it is still ahead. Either way it is after `now`. -/
+theorem next_heartbeat_spec (cfg : Config) (slot now : Std.U64) (overdue : Bool) :
+    next_heartbeat cfg slot now overdue ⦃ r =>
+      (overdue = true → r.val = min (now.val + cfg.poll.val) U64.max) ∧
+      (overdue = false → now.val < min (slot.val + cfg.poll.val) U64.max →
+        r.val = min (slot.val + cfg.poll.val) U64.max) ∧
+      (now.val < U64.max → 0 < cfg.poll.val → now.val < r.val) ⦄ := by
+  unfold next_heartbeat
+  progress as ⟨n, hn⟩
+  split
+  · progress as ⟨r, hr⟩
+    refine ⟨fun _ => hr, fun h1 h2 => ?_, fun _ _ => ?_⟩ <;> simp_all <;> sat_tac
+  · split
+    · progress as ⟨r, hr⟩
+      refine ⟨fun _ => hr, fun _ h2 => ?_, fun _ _ => ?_⟩ <;> sat_tac
+    · simp only [WP.spec_ok]
+      refine ⟨fun h => ?_, fun _ _ => hn, fun _ _ => ?_⟩ <;> simp_all <;> sat_tac
+
+/-- When a failed read is retried (spec P8; issues #20, #23). With no
+deadline, after the delay. With one: past it, nothing is waited for; a
+retry is never in the past, never past the deadline and never later than
+the delay asks; if a read sent now could still be answered before the
+deadline, the retry goes out early enough to be answered before it too; and
+nothing is retried only when the delay ends past the deadline and no read
+could be answered before it anyway. -/
+theorem retry_at_spec (now delay : Std.U64) (deadline : Option Std.U64) (rpc : Std.U64) :
+    retry_at now delay deadline rpc ⦃ r =>
+      (deadline = none → ∃ t, r = .At t ∧ t.val = min (now.val + delay.val) U64.max) ∧
+      ∀ d, deadline = some d →
+        (d.val < now.val → r = .GiveUp now) ∧
+        (now.val ≤ d.val →
+          (∀ t, r = .At t →
+            now.val ≤ t.val ∧ t.val ≤ d.val ∧ t.val ≤ now.val + delay.val ∧
+            (now.val + rpc.val < d.val → t.val + rpc.val ≤ d.val)) ∧
+          (∀ t, r = .GiveUp t →
+            t.val = min (d.val + 1) U64.max ∧ d.val < now.val + delay.val ∧
+            d.val ≤ now.val + rpc.val)) ⦄ := by
+  unfold retry_at
+  progress as ⟨a, ha⟩
+  cases deadline with
+  | none => simp [ha]
+  | some d =>
+    simp only []
+    split
+    · simp only [WP.spec_ok]
+      refine ⟨by simp, fun d' hd => ?_⟩
+      simp only [Option.some.injEq] at hd; subst hd
+      refine ⟨fun _ => ?_, fun h => ?_⟩ <;> simp_all <;> sat_tac
+    · progress as ⟨last, hl⟩
+      split
+      · simp only [WP.spec_ok]
+        refine ⟨by simp, fun d' hd => ?_⟩
+        simp only [Option.some.injEq] at hd; subst hd
+        refine ⟨fun h => by sat_tac, fun _ => ⟨fun t ht => ?_, fun t ht => by simp at ht⟩⟩
+        simp only [Retry.At.injEq] at ht; subst ht
+        refine ⟨?_, ?_, ?_, fun _ => ?_⟩ <;> sat_tac
+      · split
+        · simp only [WP.spec_ok]
+          refine ⟨by simp, fun d' hd => ?_⟩
+          simp only [Option.some.injEq] at hd; subst hd
+          refine ⟨fun h => by sat_tac, fun _ => ⟨fun t ht => ?_, fun t ht => by simp at ht⟩⟩
+          simp only [Retry.At.injEq] at ht; subst ht
+          refine ⟨?_, ?_, ?_, fun _ => ?_⟩ <;> sat_tac
+        · split
+          · simp only [WP.spec_ok]
+            refine ⟨by simp, fun d' hd => ?_⟩
+            simp only [Option.some.injEq] at hd; subst hd
+            refine ⟨fun h => by sat_tac, fun _ => ⟨fun t ht => ?_, fun t ht => by simp at ht⟩⟩
+            simp only [Retry.At.injEq] at ht; subst ht
+            refine ⟨?_, ?_, ?_, fun _ => ?_⟩ <;> sat_tac
+          · progress as ⟨g, hg⟩
+            refine ⟨by simp, fun d' hd => ?_⟩
+            simp only [Option.some.injEq] at hd; subst hd
+            refine ⟨fun h => by sat_tac, fun _ => ⟨fun t ht => by simp at ht, fun t ht => ?_⟩⟩
+            simp only [Retry.GiveUp.injEq] at ht; subst ht
+            refine ⟨hg, ?_, ?_⟩ <;> sat_tac
+
+/-- The driver stops waiting at an acquiring state's deadline and, while a
+heartbeat is out, at the end of the lease: the lease is valid at no later
+time. Other states have no limit. -/
+theorem give_up_at_spec (cfg : Config) (s : State) :
+    give_up_at cfg s ⦃ r =>
+      (s.deadline?.isSome = true → r = s.deadline?) ∧
+      (s.heartbeatOut = true → ∀ l, s.leaseStart? = some l →
+        ∃ t, r = some t ∧ t.val = min (l.val + cfg.hold.val) U64.max ∧ ∀ now : Std.U64,
+          l.val ≤ now.val → now.val - l.val ≤ cfg.hold.val → now.val ≤ t.val) ∧
+      (s.deadline?.isSome = false → s.heartbeatOut = false → r = none) ⦄ := by
+  unfold give_up_at
+  cases s
+  case Renewing f v l cur p rel =>
+    simp only []
+    progress as ⟨t, ht⟩
+    refine ⟨by simp [State.deadline?], ?_, by simp [State.heartbeatOut]⟩
+    intro _ l' hl'
+    simp only [State.leaseStart?, Option.some.injEq] at hl'
+    subst hl'
+    exact ⟨t, rfl, ht, fun now h1 h2 => by sat_tac⟩
+  case RenewResolving f v l cur p rel =>
+    simp only []
+    progress as ⟨t, ht⟩
+    refine ⟨by simp [State.deadline?], ?_, by simp [State.heartbeatOut]⟩
+    intro _ l' hl'
+    simp only [State.leaseStart?, Option.some.injEq] at hl'
+    subst hl'
+    exact ⟨t, rfl, ht, fun now h1 h2 => by sat_tac⟩
+  all_goals simp [State.deadline?, State.heartbeatOut]
+
 end LockCore

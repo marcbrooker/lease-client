@@ -1041,3 +1041,131 @@ pub fn fence(s: State) -> Option<u64> {
         _ => None,
     }
 }
+
+// ---------------------------------------------------------------- timing
+//
+// When the driver acts: how long a failed read waits before it is retried,
+// when the driver stops waiting for a step that has a deadline, and when the
+// next heartbeat goes out. The driver keeps the clocks and the retry budget;
+// these decide the times, and are proved in Lean (`Proofs.lean`, "Timing").
+
+/// `a + b`, or `u64::MAX` if that overflows.
+fn add_sat(a: Millis, b: Millis) -> Millis {
+    if a <= u64::MAX - b {
+        a + b
+    } else {
+        u64::MAX
+    }
+}
+
+/// `a - b`, or 0 if `b > a`. Written out, not `saturating_sub`, so the
+/// Lean model needs no axiom for it.
+#[allow(clippy::implicit_saturating_sub)]
+fn sub_sat(a: Millis, b: Millis) -> Millis {
+    if a >= b {
+        a - b
+    } else {
+        0
+    }
+}
+
+/// The last local time at which the core in state `s` will still issue a
+/// request: an acquisition's deadline, or the end of the lease while a
+/// heartbeat is unresolved. `None` for a state with no such limit. The core
+/// enforces the limit itself; the driver uses it so that no wait runs past
+/// it. Proved in Lean (`give_up_at_spec`): for a holder, the lease is valid
+/// at no time after it.
+pub fn give_up_at(cfg: Config, s: State) -> Option<Millis> {
+    match s {
+        State::Reading { deadline, .. }
+        | State::Waiting { deadline, .. }
+        | State::Writing { deadline, .. }
+        | State::Resolving { deadline, .. } => Some(deadline),
+        State::Renewing { lease_start, .. } | State::RenewResolving { lease_start, .. } => {
+            Some(add_sat(lease_start, cfg.hold))
+        }
+        _ => None,
+    }
+}
+
+/// The delay before a failed read is retried, from the doubled backoff the
+/// driver's budget gives (`doubled`): never more than the heartbeat period
+/// (`cfg.poll`), and the full period when the budget has no token left.
+/// Proved in Lean (`retry_delay_spec`).
+pub fn retry_delay(cfg: Config, doubled: Millis, has_token: bool) -> Millis {
+    if !has_token || doubled > cfg.poll {
+        cfg.poll
+    } else {
+        doubled
+    }
+}
+
+/// When the driver acts on a failed read, which it would retry `delay` after
+/// `now`.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+pub enum Retry {
+    /// Retry the read at this time.
+    At(Millis),
+    /// Retry nothing: wake at this time, past the deadline, so the core gives
+    /// up then.
+    GiveUp(Millis),
+}
+
+/// When a failed read is retried, given the step's deadline (`give_up_at`)
+/// and the time a read may take to be answered (`rpc`). Never past the
+/// deadline, and never later than `delay` asks. If the delay would end after
+/// the last moment a read can still be answered before the deadline
+/// (`deadline - rpc`), the retry goes out at that moment instead, so a store
+/// that came back in time is still seen. If that moment has passed too, the
+/// retry goes out as due if that is by the deadline; otherwise nothing is
+/// retried. Proved in Lean (`retry_at_spec`).
+pub fn retry_at(now: Millis, delay: Millis, deadline: Option<Millis>, rpc: Millis) -> Retry {
+    let at = add_sat(now, delay);
+    match deadline {
+        None => Retry::At(at),
+        Some(d) => {
+            if now > d {
+                Retry::GiveUp(now)
+            } else {
+                let last = sub_sat(d, rpc);
+                if at <= last {
+                    Retry::At(at)
+                } else if now < last {
+                    Retry::At(last)
+                } else if at <= d {
+                    Retry::At(at)
+                } else {
+                    Retry::GiveUp(add_sat(d, 1))
+                }
+            }
+        }
+    }
+}
+
+/// When the first heartbeat of a lease that started at `lease_start` goes
+/// out: a period after the lease start, or now if that has passed. Proved in
+/// Lean (`first_heartbeat_spec`).
+pub fn first_heartbeat(cfg: Config, lease_start: Millis, now: Millis) -> Millis {
+    let due = add_sat(lease_start, cfg.poll);
+    if due > now {
+        due
+    } else {
+        now
+    }
+}
+
+/// When the heartbeat after one sent at `now` goes out, the one sent having
+/// been due at `slot`. If it was overdue (its slot passed while an earlier
+/// heartbeat was being resolved), the next goes a period after it was sent:
+/// missed heartbeats are not made up in a burst. Otherwise the schedule keeps
+/// its slots, unless the next slot has passed too. Proved in Lean
+/// (`next_heartbeat_spec`).
+pub fn next_heartbeat(cfg: Config, slot: Millis, now: Millis, overdue: bool) -> Millis {
+    let next = add_sat(slot, cfg.poll);
+    if overdue || next <= now {
+        add_sat(now, cfg.poll)
+    } else {
+        next
+    }
+}

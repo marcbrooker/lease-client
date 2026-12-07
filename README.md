@@ -558,6 +558,15 @@ Separately:
   #18). From a state that holds the lock with no release pending, a step
   on any event but `Release` leaves no release pending, does not enter
   `Releasing`, and sends no write that releases the record.
+- **When the driver acts** (`retry_delay_spec`, `retry_at_spec`,
+  `give_up_at_spec`, `first_heartbeat_spec`, `next_heartbeat_spec`). The
+  driver keeps the clocks and the retry budget, but the core decides the
+  times: a retry waits at most the heartbeat period, is never sent past its
+  step's deadline, and goes out early enough to be answered before it when
+  that is possible; the driver stops waiting for a heartbeat when the hold
+  window ends; heartbeats go a period apart, and the one after an overdue
+  heartbeat a period after it. Issues #14, #20, #21 and #23 were in this
+  code while the driver had it.
 - **The guard names the session** (`fence_spec`). `fence`, which
   `Lease::guard` reads, is the session's fence while the lock is held and
   `None` otherwise.
