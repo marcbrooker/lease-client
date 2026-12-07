@@ -997,10 +997,11 @@ produces a counterexample:
   (lease, clock and pause bounds, timeouts, heartbeat periods per client,
   network latency).
   A seed replays exactly in any process (`tests/replay.rs`).
-  `scripts/sim_mutants.py` checks that five library mutants (an oversized
+  `scripts/sim_mutants.py` checks that seven library mutants (an oversized
   hold window, a misdated lease, own-write recognition off, no polling, no
-  late writes) each make the simulation fail, and two more the model
-  monitor (below) must catch. It applies them in a git
+  late writes, and the retry timing bugs of issues #14 and #20, which the
+  liveness checks catch) each make the simulation fail, and two more the
+  model monitor (below) must catch. It applies them in a git
   worktree under `target/mutants`, never in the checkout.
 - **Model monitor** ([`docs/simulation.md`](docs/simulation.md), "The model
   monitor"). Traced simulation runs, with every client's clock at the true

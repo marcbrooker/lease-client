@@ -230,6 +230,15 @@ pub struct Report {
     /// Holder crashes P9 was checked on.
     pub p9_checked: u64,
     pub p2_violations: Vec<String>,
+    /// Liveness, from each client's steps on its own clock (spec P9, "With
+    /// faults"; `Liveness::check`): a failed read retried later than its
+    /// answer plus the heartbeat period allows (issue #14), or a session
+    /// ended `Expired` or `NotReleased` whose last read went out too early to
+    /// be the last chance before the hold window ended (issue #20).
+    pub liveness_violations: Vec<String>,
+    /// Reads retried after a failure, and sessions ended by a failed read
+    /// after the hold window, that the liveness checks looked at.
+    pub liveness_checked: (u64, u64),
     pub p3_violations: Vec<String>,
     pub client_errors: Vec<String>,
     /// `acquire` and `release` futures the application dropped
@@ -775,6 +784,83 @@ struct ClientSpec {
     cfg: Config,
 }
 
+/// The liveness checks on one client's steps, in its local milliseconds.
+///
+/// The driver performs a `Read` at once, and after a failed read waits its
+/// backoff before it delivers `ReadFailed`, whose step issues the retry. So
+/// from a `Read` to the next `ReadFailed` is one answer (at most
+/// `rpc_timeout`) plus one backoff (at most the heartbeat period,
+/// `retry_delay_spec`), on the client's clock (`rate_ppm` off real time). And
+/// a session the core ends on a failed read after its hold window must have
+/// sent that read no earlier than two answers before the window's end: a
+/// failure seen more than one answer before the end is retried in time to
+/// be answered before it (`retry_at_spec`, `store_back_seen`).
+struct Liveness {
+    rpc: u64,
+    poll: u64,
+    hold: u64,
+    rate_ppm: i64,
+    last_read: Option<u64>,
+}
+
+impl Liveness {
+    fn new(cfg: &Config, rate_ppm: i64) -> Self {
+        let ms = |d: Duration| d.as_millis() as u64;
+        Liveness {
+            rpc: ms(cfg.rpc_timeout) + 1,
+            poll: ms(cfg.heartbeat_period),
+            hold: ms(cfg.hold().expect("a valid config")),
+            rate_ppm,
+            last_read: None,
+        }
+    }
+
+    /// `d` on this client's clock, with 2 ms for rounding.
+    fn local(&self, d: u64) -> u64 {
+        (d as i128 * (1_000_000 + self.rate_ppm.max(0) as i128) / 1_000_000) as u64 + 2
+    }
+
+    fn check(
+        &mut self,
+        s: lock_core::State,
+        ev: lock_core::Event,
+        now: u64,
+        cmd: lock_core::Command,
+        report: &mut Report,
+    ) {
+        use lock_core::{Command, Event};
+        if ev == Event::ReadFailed {
+            if let Some(sent) = self.last_read {
+                report.liveness_checked.0 += 1;
+                let bound = self.local(self.rpc + self.poll);
+                if now.saturating_sub(sent) > bound {
+                    report.liveness_violations.push(format!(
+                        "a failed read sent at {sent} ms was retried at {now} ms, \
+                         more than rpc_timeout plus the heartbeat period ({bound} ms) later"
+                    ));
+                }
+            }
+            if matches!(cmd, Command::Expired | Command::NotReleased) {
+                if let (Some(start), Some(sent)) = (lock_core::lease_start(s), self.last_read) {
+                    report.liveness_checked.1 += 1;
+                    let end = start + self.hold;
+                    let earliest = end.saturating_sub(self.local(2 * self.rpc));
+                    if sent < earliest {
+                        report.liveness_violations.push(format!(
+                            "a session ended {cmd:?} at {now} ms on a read sent at {sent} ms, \
+                             before {earliest} ms: the hold window ended at {end} ms, and a \
+                             retry could still have been answered before it"
+                        ));
+                    }
+                }
+            }
+        }
+        if cmd == Command::Read {
+            self.last_read = Some(now);
+        }
+    }
+}
+
 async fn client_loop(spec: ClientSpec, oracle: Shared) -> turmoil::Result {
     // Everything random comes from the run's seed, so a seed replays exactly
     // in any process. A restarted client (host bounce) seeds from its
@@ -794,8 +880,10 @@ async fn client_loop(spec: ClientSpec, oracle: Shared) -> turmoil::Result {
         .with_nonce_seed(rng.random())
         .with_step_observer({
             let oracle = oracle.clone();
+            let live = std::sync::Mutex::new(Liveness::new(&spec.cfg, spec.rate_ppm));
             move |s, ev, local, s2, cmd| {
                 let mut o = oracle.lock().unwrap();
+                live.lock().unwrap().check(s, ev, local, cmd, &mut o.report);
                 *o.report
                     .transitions
                     .entry(transition_name(s, ev, s2, cmd))

@@ -105,6 +105,26 @@ MUTANTS = [
         "crashes",
         "P9",
     ),
+    # The liveness checks (`Liveness` in crates/lock-sim/src/lib.rs) must
+    # catch the timing bugs of issues #14 and #20 come back.
+    Mutant(
+        "retry-delay-uncapped",
+        "a retry waits longer than the heartbeat period (issue #14)",
+        "crates/lock-core/src/lib.rs",
+        "    if !has_token || doubled > cfg.poll {",
+        "    if !has_token {",
+        "nominal",
+        "liveness",
+    ),
+    Mutant(
+        "retry-no-last-read",
+        "a retry is put off past the last moment it could be answered (issue #20)",
+        "crates/lock-core/src/lib.rs",
+        "                } else if now < last {",
+        "                } else if false {",
+        "nominal",
+        "liveness",
+    ),
     Mutant(
         "no-late-writes",
         "the store applies every write on time: the late-landing fault is gone",

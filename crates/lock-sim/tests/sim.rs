@@ -66,6 +66,7 @@ fn nominal_faults_keep_p1_p2_p3() {
     let mut total_by_nonce = 0;
     let mut total_intervals = 0;
     let mut late = [0u64; 4];
+    let mut live = (0u64, 0u64);
     let mut transitions = std::collections::BTreeMap::<String, u64>::new();
     for seed in seeds() {
         let r = run(seed, Scenario::Nominal, 3, DURATION);
@@ -99,6 +100,13 @@ fn nominal_faults_keep_p1_p2_p3() {
         for (k, n) in r.transitions {
             *transitions.entry(k).or_default() += n;
         }
+        assert!(
+            r.liveness_violations.is_empty(),
+            "seed {seed}: liveness {:?}",
+            &r.liveness_violations[..r.liveness_violations.len().min(3)]
+        );
+        live.0 += r.liveness_checked.0;
+        live.1 += r.liveness_checked.1;
         assert!(
             r.client_errors.is_empty(),
             "seed {seed}: {:?}",
@@ -157,6 +165,16 @@ fn nominal_faults_keep_p1_p2_p3() {
     assert!(
         total_by_nonce > 0,
         "no acquisition was resolved by its writer nonce"
+    );
+    // Non-vacuity of the liveness checks: failed reads were retried, and
+    // sessions ended on a failed read after their hold window.
+    eprintln!(
+        "liveness: {} retries and {} sessions ended on a failed read checked",
+        live.0, live.1
+    );
+    assert!(
+        live.0 > 0 && live.1 > 0,
+        "liveness checks not exercised: {live:?}"
     );
 }
 

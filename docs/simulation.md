@@ -102,6 +102,16 @@ configuration.
   and the session's fence. A violation is an act by an older session after
   a newer session has acted. This is the oracle that sees a broken A3: a
   pause between check and act does not change any validity interval.
+- **Liveness** (`Liveness` in `src/lib.rs`; issues #14, #20). Every step of
+  each client is checked on its own clock. A failed read is retried within
+  one answer and one heartbeat period of being sent (`retry_delay_spec`).
+  A session ended `Expired` or `NotReleased` by a failed read after its hold
+  window sent that read no more than two answers before the window ended:
+  a failure seen earlier is retried in time to be answered before the end
+  (`retry_at_spec`, `store_back_seen`). The nominal scenario must check both
+  (about 200,000 retries and 1,000 such sessions over 200 seeds), and
+  `scripts/sim_mutants.py` brings back each of the two bugs to show the
+  checks catch them.
 - **Transition coverage (non-vacuity).** Every step of the core is reported
   through a test-hook observer and counted by transition
   (`State + Event -> State / Command`). A campaign of 100 seeds or more must
