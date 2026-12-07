@@ -2186,4 +2186,170 @@ mod faults {
         }
         assert!(swept > 20, "only {swept} stall points");
     }
+
+    // The starvation sweep: every public future that uses the store,
+    // polled k times and then kept without being polled, for k up to the
+    // number of polls it needs. The client's lease on another key must stay
+    // `Held` and valid for two leases meanwhile: no future the caller keeps
+    // and does not poll may hold up the heartbeats (issues #12, #19). Each
+    // case has its own server, store and client, and they run at once.
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kept {
+        Acquire,
+        ClientRead,
+        StoreRead,
+        StoreCas,
+        Fenced,
+        Release,
+    }
+
+    fn starve_cfg() -> crate::Config {
+        crate::Config {
+            lease: Duration::from_millis(1_500),
+            max_clock_rate_error_ppm: 1_000,
+            max_pause: Duration::from_millis(50),
+            heartbeat_period: Duration::from_millis(300),
+            rpc_timeout: Duration::from_millis(200),
+            retry_backoff: Duration::from_millis(10),
+        }
+    }
+
+    /// Polls `f` `k` times, 10 ms apart, then keeps it unpolled for two
+    /// leases while checking `held`. True if `f` was still pending (the case
+    /// tested something).
+    async fn keep_unpolled<F: std::future::Future>(
+        f: F,
+        k: usize,
+        held: impl Fn() -> Option<String>,
+        ctx: &str,
+    ) -> bool {
+        let mut f = std::pin::pin!(f);
+        let mut pending = true;
+        for _ in 0..k {
+            pending =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx).is_pending()))
+                    .await;
+            if !pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(state) = held() {
+                panic!(
+                    "{ctx}: the lease on another key was lost while the future was kept: {state}"
+                );
+            }
+        }
+        pending
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_kept_future_starves_the_clients_other_lease() {
+        let mut set = tokio::task::JoinSet::new();
+        let slots = Arc::new(tokio::sync::Semaphore::new(6));
+        for kept in [
+            Kept::Acquire,
+            Kept::ClientRead,
+            Kept::StoreRead,
+            Kept::StoreCas,
+            Kept::Fenced,
+            Kept::Release,
+        ] {
+            for k in 1..=6 {
+                let slots = slots.clone();
+                set.spawn(async move {
+                    // Six cases at a time, so load does not time requests out.
+                    let _slot = slots.acquire_owned().await.unwrap();
+                    // Reads find the keys free until the client holds "b"
+                    // (and, for `Release`, "d"); from then on they find a
+                    // held record, so a kept `acquire` waits.
+                    let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let t = taken.clone();
+                    let (s, _, _, _) = stalling_store(move |sql: &str, _| {
+                        if !sql.starts_with("SELECT") {
+                            Answer::Count(1)
+                        } else if t.load(std::sync::atomic::Ordering::SeqCst) {
+                            // Named for this client, by a write it does not
+                            // track: a kept `acquire` waits it out, and a
+                            // heartbeat's resolving read (under load one can
+                            // time out) keeps the lock (P5), as it should.
+                            let mut r = stored(ME, 1, 1_000, false);
+                            r.lease_ms = 1_500;
+                            row(r)
+                        } else {
+                            Answer::Rows(vec![])
+                        }
+                    })
+                    .await;
+                    let client = crate::LockClient::with_owner(s, starve_cfg(), ME).unwrap();
+                    let b = client
+                        .acquire("b", Duration::from_secs(3))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let d = match kept {
+                        Kept::Release => Some(
+                            client
+                                .acquire("d", Duration::from_secs(3))
+                                .await
+                                .unwrap()
+                                .unwrap(),
+                        ),
+                        _ => None,
+                    };
+                    taken.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let held = || {
+                        (b.status() != crate::LeaseStatus::Held || !b.is_valid())
+                            .then(|| format!("{:?}, valid {}", b.status(), b.is_valid()))
+                    };
+                    let ctx = format!("{kept:?} kept after {k} polls");
+                    let g = FenceGuard {
+                        key: "c".into(),
+                        owner: ME,
+                        fence: 1,
+                    };
+                    match kept {
+                        Kept::Acquire => {
+                            keep_unpolled(
+                                client.acquire("a", Duration::from_secs(5)),
+                                k,
+                                held,
+                                &ctx,
+                            )
+                            .await
+                        }
+                        Kept::ClientRead => keep_unpolled(client.read("a"), k, held, &ctx).await,
+                        Kept::StoreRead => {
+                            keep_unpolled(client.store().read("a"), k, held, &ctx).await
+                        }
+                        Kept::StoreCas => {
+                            keep_unpolled(
+                                client.store().cas("a", None, stored(ME, 1, 1, false)),
+                                k,
+                                held,
+                                &ctx,
+                            )
+                            .await
+                        }
+                        Kept::Fenced => {
+                            keep_unpolled(client.store().fenced(&g, vec![]), k, held, &ctx).await
+                        }
+                        Kept::Release => keep_unpolled(d.unwrap().release(), k, held, &ctx).await,
+                    }
+                });
+            }
+        }
+        let mut pending = 0;
+        while let Some(r) = set.join_next().await {
+            pending += usize::from(r.unwrap());
+        }
+        // Non-vacuity: most cases kept a future that was still pending.
+        assert!(
+            pending >= 18,
+            "only {pending} of 36 kept futures were still pending"
+        );
+    }
 }

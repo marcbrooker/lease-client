@@ -1067,6 +1067,15 @@ produces a counterexample:
   may be left: no connection open at the server (the fakes keep reading
   until the client closes) and no task of the store's still alive (tokio's
   runtime metrics). The connection check catches issue #17 brought back.
+- **Starvation sweep** (`no_kept_future_starves_the_clients_other_lease`
+  in `src/dsql.rs`). Every public future that uses the DSQL store (`acquire`,
+  `LockClient::read`, the store's `read`, `cas` and `fenced`, and
+  `release`) is polled k times, for k from 1 to 6, and then kept without
+  being polled for two leases. The client's lease on another key must stay
+  `Held` and valid all that time. It catches issue #12 brought back
+  (requests run in the caller's future instead of their own task).
+  DynamoDB's requests share no connection, so this has no counterpart
+  there.
 - **DSQL error handling** (`src/dsql.rs`, module `faults`, 17 tests besides
   the black holes, run with
   `--features dsql`, no cluster). The real `DsqlStore` and tokio-postgres
