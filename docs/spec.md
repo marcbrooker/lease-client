@@ -139,6 +139,12 @@ most once more only if its lock check still passes, and then the session
 still holds the lock (P3). A retry whose lock check fails then is why
 `Rejected` is settled like `Fatal` and `Retry` below (issue #7).
 
+That is per call. A caller that calls `fenced` again after `Unknown` makes a
+new call with a new token and the same fence, and the first call's request
+may still be applied after the second. Both then apply, unless the writes
+carry a condition of their own that the first one's effect makes fail
+(issue #36).
+
 So a definite "not applied" (`Fatal`, `Retry`, `Rejected`) needs every
 attempt to be known not to have applied. On DynamoDB that holds only when the
 SDK sent the request once: after a retry, an error on the last attempt says

@@ -52,7 +52,11 @@ pub enum FencedOutcome {
     /// conflicting transaction, throttling; on DSQL also a takeover that
     /// commits while the transaction is open). Retrying may succeed.
     Retry(String),
-    /// The writes may or may not have been applied.
+    /// The writes may or may not have been applied, now or later: a request
+    /// that timed out may still be on its way. A read that shows nothing
+    /// does not settle it, and a retry carries the same fence, so only a
+    /// write with a condition of its own (one that fails if the first
+    /// landed) is safe to retry.
     Unknown(String),
     /// Nothing was applied, and retrying will not help (a missing table,
     /// denied access).
