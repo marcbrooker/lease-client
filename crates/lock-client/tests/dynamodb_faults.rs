@@ -36,6 +36,9 @@ enum Reply {
     Drop,
     /// Keep the connection open and never answer (a black hole).
     Hang,
+    /// Send the status line and headers of a 200, then nothing more, with
+    /// the connection left open.
+    HangAfterHead,
 }
 
 type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
@@ -105,6 +108,14 @@ async fn serve(mut sock: TcpStream, handler: Handler) {
             }
             Reply::Drop => return,
             Reply::Hang => {
+                let _keep_open = sock;
+                std::future::pending::<()>().await;
+                return;
+            }
+            Reply::HangAfterHead => {
+                let head = "HTTP/1.1 200 X\r\ncontent-type: application/x-amz-json-1.0\r\n\
+                            content-length: 100\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
                 let _keep_open = sock;
                 std::future::pending::<()>().await;
                 return;
@@ -1110,4 +1121,115 @@ async fn black_hole_fenced_returns_unknown() {
     )
     .await;
     assert!(matches!(out, FencedOutcome::Unknown(_)), "fenced: {out:?}");
+}
+
+// The stall sweep: for each store call, the endpoint stalls on the SDK's
+// k-th attempt (the attempts before it answered 500), either before it
+// answers or after the status line and headers, with the connection left
+// open; and once with a credentials provider that never answers. Every call
+// must return within its limits, and the store must answer the same call
+// afterwards. The systematic form of the black-hole tests above.
+
+#[derive(Clone, Copy, Debug)]
+enum Call {
+    Read,
+    Insert,
+    Update,
+    Fenced,
+}
+
+async fn ddb_call(s: &DynamoStore, c: Call) -> String {
+    let out = match c {
+        Call::Read => format!("{:?}", s.read("k").await),
+        Call::Insert => format!("{:?}", s.cas("k", None, record(1, 1, 1, 5)).await),
+        Call::Update => format!("{:?}", s.cas("k", Some(1), record(1, 1, 2, 6)).await),
+        Call::Fenced => format!("{:?}", s.fenced(&guard(), a_put()).await),
+    };
+    // Only the kind of answer: error messages carry details that differ.
+    out.split('(').next().unwrap_or("").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_call_returns_when_the_endpoint_stalls_at_any_attempt() {
+    let mut swept = 0;
+    for c in [Call::Read, Call::Insert, Call::Update, Call::Fenced] {
+        for attempt in 1..=3usize {
+            for phase in [Reply::Hang, Reply::HangAfterHead] {
+                let stall = Arc::new(Mutex::new(Some((attempt, phase))));
+                let seen = Arc::new(AtomicUsize::new(0));
+                let (st, sn) = (stall.clone(), seen.clone());
+                let port = fake_dynamodb(handler(move |_, _| {
+                    let n = sn.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut st = st.lock().unwrap();
+                    match st.take() {
+                        Some((k, p)) if n < k => {
+                            *st = Some((k, p));
+                            Reply::Err(500, "InternalServerError", json!({}))
+                        }
+                        Some((_, p)) => p,
+                        None => Reply::Ok(json!({})),
+                    }
+                }))
+                .await;
+                let s = store(port, 3)
+                    .with_request_timeout(Duration::from_millis(500))
+                    .with_fenced_timeout(Duration::from_millis(500));
+                let start = tokio::time::Instant::now();
+                let out = tokio::time::timeout(Duration::from_secs(3), ddb_call(&s, c)).await;
+                assert!(
+                    out.is_ok(),
+                    "{c:?}, stall at attempt {attempt}: still waiting after {:?}",
+                    start.elapsed()
+                );
+                // The endpoint answers again; the store recovers. Under the
+                // load of the other tests a first try can still time out.
+                let mut again = String::new();
+                for _ in 0..10 {
+                    again = ddb_call(&s, c).await;
+                    if !again.starts_with("Err") && !again.starts_with("Unknown") {
+                        break;
+                    }
+                }
+                assert!(
+                    !again.starts_with("Err") && !again.starts_with("Unknown"),
+                    "{c:?} after a stall at attempt {attempt}: {again}"
+                );
+                swept += 1;
+            }
+        }
+    }
+    assert_eq!(swept, 24);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_call_returns_when_the_credentials_provider_stalls() {
+    #[derive(Debug)]
+    struct Stalled;
+    impl aws_credential_types::provider::ProvideCredentials for Stalled {
+        fn provide_credentials<'a>(
+            &'a self,
+        ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            aws_credential_types::provider::future::ProvideCredentials::new(std::future::pending())
+        }
+    }
+    let port = fake_dynamodb(handler(|_, _| Reply::Ok(json!({})))).await;
+    let conf = aws_sdk_dynamodb::Config::builder()
+        .behavior_version_latest()
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Stalled)
+        .endpoint_url(format!("http://127.0.0.1:{port}"))
+        .build();
+    let s = DynamoStore::new(aws_sdk_dynamodb::Client::from_conf(conf), "locks")
+        .with_request_timeout(Duration::from_millis(500))
+        .with_fenced_timeout(Duration::from_millis(500));
+    for c in [Call::Read, Call::Insert, Call::Update, Call::Fenced] {
+        let out = tokio::time::timeout(Duration::from_secs(3), ddb_call(&s, c)).await;
+        assert!(
+            out.is_ok(),
+            "{c:?} with stalled credentials: still waiting after 3 s"
+        );
+    }
 }

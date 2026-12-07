@@ -2039,4 +2039,123 @@ mod faults {
         );
         drop(fenced);
     }
+
+    // The stall sweep: for each store call, the server goes silent after
+    // its k-th message, for every k from the startup message to the call's
+    // last one, with the socket left open. Every call must return within its
+    // limits, and the store must answer the same call afterwards. This is
+    // the systematic form of the black-hole tests above, which stall one
+    // step each.
+
+    /// A store whose connections reach the stalling server, with short
+    /// limits so a sweep runs in seconds.
+    async fn stalling_store(
+        script: impl Fn(&str, bool) -> Answer + Send + Sync + 'static,
+    ) -> (DsqlStore, fake_pg::Stall, fake_pg::Stall) {
+        let (port, _, (stall, read)) = fake_pg::start_with_stall(Arc::new(script)).await;
+        let sdk = SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let mut s = DsqlStore::new(sdk, "127.0.0.1", "us-east-1", "lock_client", "locks")
+            .unwrap()
+            .with_fenced_wait(Duration::from_millis(300))
+            .with_fenced_timeout(Duration::from_millis(500))
+            .with_request_timeout(Duration::from_millis(500));
+        s.conn.set_connect_limit(Duration::from_millis(500));
+        s.conn.set_connector(Arc::new(move || {
+            Box::pin(async move {
+                let mut cfg = tokio_postgres::Config::new();
+                cfg.host("127.0.0.1")
+                    .port(port)
+                    .user("lock_client")
+                    .dbname("postgres")
+                    .ssl_mode(tokio_postgres::config::SslMode::Disable);
+                let (client, conn) = cfg
+                    .connect(tokio_postgres::NoTls)
+                    .await
+                    .map_err(|e| StoreError::Transient(e.to_string()))?;
+                Ok(PgConn::spawn(client, conn))
+            })
+        }));
+        (s, stall, read)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Call {
+        Read,
+        Insert,
+        Update,
+        Fenced,
+    }
+
+    async fn call(s: &DsqlStore, c: Call) -> String {
+        let g = FenceGuard {
+            key: "k".into(),
+            owner: ME,
+            fence: 3,
+        };
+        match c {
+            Call::Read => format!("{:?}", s.read("k").await),
+            Call::Insert => format!("{:?}", s.cas("k", None, stored(ME, 1, 1, false)).await),
+            Call::Update => format!("{:?}", s.cas("k", Some(7), stored(ME, 3, 8, false)).await),
+            Call::Fenced => format!(
+                "{:?}",
+                s.fenced(
+                    &g,
+                    vec![Statement::new("UPDATE resource SET v = $1").bind(1i64)]
+                )
+                .await
+            ),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_call_returns_when_the_server_stalls_at_any_message() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Every write applies, and the record read back is absent.
+        let script = |sql: &str, _: bool| {
+            if sql.starts_with("SELECT") {
+                Answer::Rows(vec![])
+            } else {
+                Answer::Count(1)
+            }
+        };
+        let mut swept = 0;
+        for c in [Call::Read, Call::Insert, Call::Update, Call::Fenced] {
+            // How many messages the call takes on a fresh connection.
+            let (s, _, read) = stalling_store(script).await;
+            let ok = call(&s, c).await;
+            let messages = read.load(SeqCst);
+            assert!(messages > 1, "{c:?}: {messages} messages");
+            for k in 0..messages {
+                let (s, stall, _) = stalling_store(script).await;
+                stall.store(k, SeqCst);
+                let start = tokio::time::Instant::now();
+                // The limits: 300 ms for the slot, 500 ms to connect, 500 ms
+                // for the request; 3 s is plenty.
+                let out = tokio::time::timeout(Duration::from_secs(3), call(&s, c)).await;
+                assert!(
+                    out.is_ok(),
+                    "{c:?} with the server silent after message {k}: still waiting after {:?}",
+                    start.elapsed()
+                );
+                // The server answers again; the store recovers (after the
+                // hold-off of a failed connect, at most 5 s).
+                let mut again = String::new();
+                for _ in 0..30 {
+                    again = call(&s, c).await;
+                    if again == ok {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                assert_eq!(
+                    again, ok,
+                    "{c:?} after a stall at message {k}: the store did not recover"
+                );
+                swept += 1;
+            }
+        }
+        assert!(swept > 20, "only {swept} stall points");
+    }
 }

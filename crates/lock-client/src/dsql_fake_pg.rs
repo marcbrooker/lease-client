@@ -66,16 +66,52 @@ pub type Script = Arc<dyn Fn(&str, bool) -> Answer + Send + Sync>;
 pub type Log = Arc<Mutex<Vec<String>>>;
 
 pub async fn start(script: Script) -> (u16, Log) {
+    let (port, log, _) = start_with_stall(script).await;
+    (port, log)
+}
+
+/// How many more messages the server reads, over all its connections,
+/// before it stops answering: `usize::MAX` for never. When it reaches 0 the
+/// connection that read the last one goes silent, with its socket left
+/// open, and the count goes back to never. The startup message counts.
+pub type Stall = Arc<std::sync::atomic::AtomicUsize>;
+
+/// `start`, with a `Stall` the test sets to make the server go silent
+/// after a given number of messages, and a count of the messages it read.
+pub async fn start_with_stall(script: Script) -> (u16, Log, (Stall, Stall)) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let log: Log = Arc::default();
-    let l = log.clone();
+    let stall: Stall = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let read: Stall = Arc::default();
+    let (l, st, rd) = (log.clone(), stall.clone(), read.clone());
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            tokio::spawn(conn(sock, script.clone(), l.clone()));
+            tokio::spawn(conn(
+                sock,
+                script.clone(),
+                l.clone(),
+                (st.clone(), rd.clone()),
+            ));
         }
     });
-    (port, log)
+    (port, log, (stall, read))
+}
+
+/// Counts one message read; true if the server must go silent now.
+fn stalls((stall, read): &(Stall, Stall)) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    read.fetch_add(1, SeqCst);
+    let left = stall.load(SeqCst);
+    if left == usize::MAX {
+        return false;
+    }
+    if left == 0 {
+        stall.store(usize::MAX, SeqCst);
+        return true;
+    }
+    stall.store(left - 1, SeqCst);
+    false
 }
 
 fn msg(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -172,7 +208,7 @@ fn param_types(sql: &str) -> Vec<u32> {
         .collect()
 }
 
-async fn conn(mut sock: TcpStream, script: Script, log: Log) {
+async fn conn(mut sock: TcpStream, script: Script, log: Log, stall: (Stall, Stall)) {
     // Startup message: length, then protocol and parameters.
     let Ok(len) = sock.read_i32().await else {
         return;
@@ -180,6 +216,10 @@ async fn conn(mut sock: TcpStream, script: Script, log: Log) {
     let mut startup = vec![0u8; len as usize - 4];
     if sock.read_exact(&mut startup).await.is_err() {
         return;
+    }
+    if stalls(&stall) {
+        let _open = sock;
+        return std::future::pending().await;
     }
     let mut out = msg(b'R', &0i32.to_be_bytes());
     out.extend(msg(b'Z', b"I"));
@@ -199,6 +239,10 @@ async fn conn(mut sock: TcpStream, script: Script, log: Log) {
         let mut body = vec![0u8; len as usize - 4];
         if sock.read_exact(&mut body).await.is_err() {
             return;
+        }
+        if stalls(&stall) {
+            let _open = sock;
+            return std::future::pending().await;
         }
         let mut out = vec![];
         match kind {

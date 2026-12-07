@@ -118,6 +118,12 @@ impl<C: Conn> ConnSlot<C> {
     }
 
     #[cfg(any(test, shuttle))]
+    /// Replaces the limit on one connect (tests).
+    pub fn set_connect_limit(&mut self, limit: Duration) {
+        self.connect_limit = limit;
+    }
+
+    #[cfg(any(test, shuttle))]
     /// Replaces how new connections are made (tests).
     pub fn set_connector(&mut self, connector: Connector<C>) {
         self.connector = connector;

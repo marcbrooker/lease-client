@@ -1055,6 +1055,15 @@ produces a counterexample:
   default; `Retry` if DSQL's `COMMIT` was not sent, else `Unknown`). The
   store must work again once the endpoint answers. They found that
   `DynamoStore::fenced` had no bound, now `with_fenced_timeout`.
+- **Stall sweeps** (`every_call_returns_when_the_server_stalls_at_any_message`
+  in `src/dsql.rs`, `every_call_returns_when_the_endpoint_stalls_at_any_attempt`
+  and `..._the_credentials_provider_stalls` in `tests/dynamodb_faults.rs`).
+  The systematic form of the black holes: for each store call, DSQL's
+  server goes silent after its k-th message, for every k from the startup
+  message to the call's last, and DynamoDB's endpoint stalls on each SDK
+  attempt, before it answers or after the headers, and the credentials
+  provider stalls. Every call must return within its limits, and the store
+  must answer the same call afterwards.
 - **DSQL error handling** (`src/dsql.rs`, module `faults`, 17 tests besides
   the black holes, run with
   `--features dsql`, no cluster). The real `DsqlStore` and tokio-postgres
