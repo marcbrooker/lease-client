@@ -1312,6 +1312,16 @@ async fn holder_task<S: Store>(
             Error::NotReleased("a heartbeat was still unresolved when the lease ran out".into()),
             reply,
         ),
+        // A release was asked for and the core wrote nothing: the record is
+        // at the last version, so no release can be written (the core stays
+        // in `Holding`, `release_held`). The session ends here, and the lock
+        // expires on its own (issue #35).
+        Ok(Command::Nothing) if reply.is_some() => fail(
+            Error::NotReleased(
+                "the record is at the last version, so no release can be written".into(),
+            ),
+            reply,
+        ),
         Ok(other) => fail(
             Error::Internal(format!("the holder stopped on {other:?}")),
             reply,

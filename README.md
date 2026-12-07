@@ -280,7 +280,7 @@ build your tests with `RUSTFLAGS="--cfg distributed_lock_test_hooks"`.
 | `Store(msg)` | the store failed in a way retrying will not fix (missing table, access denied, a malformed record); from `client.read`, also a transient failure or a timeout |
 | `LeaseMismatch { record_ms, configured_ms }` | the record's lease is longer than this client's, so waiting this client's lease would be unsafe |
 | `KeyInUse(key)` | this client already has a session on the key |
-| `NotReleased(msg)` | `release` could not write the release in time; the lock expires on its own |
+| `NotReleased(msg)` | `release` could not write the release in time, or at all (a record at the last version); the lock expires on its own |
 | `Internal(msg)` | a bug: the core returned something the driver did not expect |
 
 Transient store errors (throttling, timeouts, dropped connections) are not
