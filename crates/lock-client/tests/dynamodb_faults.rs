@@ -158,8 +158,17 @@ async fn serve(mut sock: TcpStream, handler: Handler) {
 
 /// A store whose SDK client talks to the fake endpoint, retrying up to
 /// `attempts` times with a 1 ms backoff.
+///
+/// Each client gets its own retry partition, so its own retry quota. In
+/// the SDK's default partition every client in the process shares one
+/// quota, the earlier tests' retries use it up, and later sequences get
+/// fewer attempts than they list (issue #37). The quota itself is wanted:
+/// a client with one attempt is what a used-up quota looks like, and the
+/// answer-sequence tests run one on purpose.
 fn store(port: u16, attempts: u32) -> DynamoStore {
+    use aws_sdk_dynamodb::config::retry::RetryPartition;
     let conf = aws_sdk_dynamodb::Config::builder()
+        .retry_partition(RetryPartition::custom("dynamodb_faults").build())
         .behavior_version_latest()
         .region(Region::new("us-east-1"))
         .credentials_provider(Credentials::new("AKIDTEST", "SECRET", None, None, "test"))
@@ -663,9 +672,13 @@ enum Ans {
     Dropped,
     /// Not applied: the transaction is cancelled by a conflict (fenced only).
     Cancelled,
+    /// Not applied: `TransactionConflictException`, an ongoing transaction
+    /// includes the item (cas only). The SDK does not retry it; `cas`
+    /// sends the write again if no earlier attempt may have applied (#9).
+    TxConflict,
 }
 
-const CAS_ANSWERS: [Ans; 7] = [
+const CAS_ANSWERS: [Ans; 8] = [
     Ans::Normal,
     Ans::AppliedThen500,
     Ans::AppliedThenDrop,
@@ -673,6 +686,7 @@ const CAS_ANSWERS: [Ans; 7] = [
     Ans::ServerError,
     Ans::Denied,
     Ans::Dropped,
+    Ans::TxConflict,
 ];
 const FENCED_ANSWERS: [Ans; 8] = [
     Ans::Normal,
@@ -687,10 +701,10 @@ const FENCED_ANSWERS: [Ans; 8] = [
 /// The SDK's attempts per request in these tests.
 const ATTEMPTS: u32 = 3;
 
-/// Every sequence of `ATTEMPTS` answers from `menu`.
-fn sequences(menu: &[Ans]) -> Vec<Vec<Ans>> {
+/// Every sequence of `n` answers from `menu`.
+fn sequences(menu: &[Ans], n: u32) -> Vec<Vec<Ans>> {
     let mut out = vec![vec![]];
-    for _ in 0..ATTEMPTS {
+    for _ in 0..n {
         out = out
             .into_iter()
             .flat_map(|s| {
@@ -742,8 +756,23 @@ fn error_for(a: Ans) -> Reply {
             "TransactionCanceledException",
             json!({"CancellationReasons": [{"Code": "None"}, {"Code": "TransactionConflict"}]}),
         ),
+        Ans::TxConflict => Reply::Err(400, "TransactionConflictException", json!({})),
         Ans::Normal => unreachable!(),
     }
+}
+
+/// The attempts a sequence of `n` answers lists: up to the first answer
+/// the SDK does not retry, or all `n`. The call must make at least these
+/// (`cas` may send again after a `TxConflict`); fewer means something,
+/// such as a shared retry quota, cut the sequence short (issue #37).
+fn listed(answers: &[Ans], n: u32) -> usize {
+    let last = |a: &Ans| {
+        matches!(
+            a,
+            Ans::Normal | Ans::Denied | Ans::Cancelled | Ans::TxConflict
+        )
+    };
+    answers.iter().position(last).map_or(n as usize, |i| i + 1)
 }
 
 /// The cas half of the fake: `PutItem` against one record, `GetItem` of it.
@@ -845,16 +874,27 @@ async fn every_cas_outcome_keeps_its_promise() {
         // A valid record: its fence is at most its version (P10).
         let v = expect.map_or(1, |v| v + 1);
         let new = record(1, v, v, 5);
-        for answers in sequences(&CAS_ANSWERS) {
+        // Clients with one, two and three SDK attempts: one is also what a
+        // used-up retry quota gives.
+        let runs = (1..=ATTEMPTS)
+            .flat_map(|n| sequences(&CAS_ANSWERS, n).into_iter().map(move |a| (n, a)));
+        for (n, answers) in runs {
             let state = Arc::new(Mutex::new(Fake {
                 answers: answers.clone(),
                 record: start,
                 ..Fake::default()
             }));
             let port = fake_dynamodb(cas_fake(state.clone(), expect, new)).await;
-            let out = store(port, ATTEMPTS).cas("k", expect, new).await;
+            let out = store(port, n).cas("k", expect, new).await;
             let f = state.lock().unwrap();
-            let ctx = format!("start {start:?}, expect {expect:?}, answers {answers:?}: {out:?}");
+            let ctx = format!(
+                "start {start:?}, expect {expect:?}, {n} attempts, answers {answers:?}: {out:?}"
+            );
+            assert!(
+                f.attempt >= listed(&answers, n),
+                "{ctx}: cut short at {} attempts",
+                f.attempt
+            );
             assert!(f.applied <= 1, "{ctx}: applied {} times", f.applied);
             match &out {
                 CasOutcome::Ok => {
@@ -904,16 +944,22 @@ async fn every_cas_outcome_keeps_its_promise() {
 async fn every_fenced_outcome_keeps_its_promise() {
     let mut seen = Seen::default();
     for lock_held in [true, false] {
-        for answers in sequences(&FENCED_ANSWERS) {
+        let runs = (1..=ATTEMPTS).flat_map(|n| {
+            sequences(&FENCED_ANSWERS, n)
+                .into_iter()
+                .map(move |a| (n, a))
+        });
+        for (n, answers) in runs {
             let state = Arc::new(Mutex::new(Fake {
                 answers: answers.clone(),
                 lock_held,
                 ..Fake::default()
             }));
             let port = fake_dynamodb(fenced_fake(state.clone())).await;
-            let out = store(port, ATTEMPTS).fenced(&guard(), a_put()).await;
+            let out = store(port, n).fenced(&guard(), a_put()).await;
             let f = state.lock().unwrap();
-            let ctx = format!("lock held {lock_held}, answers {answers:?}: {out:?}");
+            let ctx = format!("lock held {lock_held}, {n} attempts, answers {answers:?}: {out:?}");
+            assert_eq!(f.attempt, listed(&answers, n), "{ctx}: attempts made");
             assert!(f.applied <= 1, "{ctx}: applied {} times", f.applied);
             let kind = match &out {
                 FencedOutcome::Applied => {

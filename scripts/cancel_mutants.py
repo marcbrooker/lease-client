@@ -29,6 +29,8 @@ CANCEL = ["--test", "cancellation", "--test", "cancellation_prop"]
 LIB = ["--lib"]
 # tests/shuttle.rs, in the Shuttle build (see run_shuttle).
 SHUTTLE = ["--release", "--test", "shuttle"]
+# The DynamoDB answer-sequence tests (fake endpoint, no AWS account).
+DYNAMO = ["--test", "dynamodb_faults", "--", "every_"]
 
 # name, file, old text, new text, test selection, what it breaks
 MUTANTS = [
@@ -71,6 +73,30 @@ MUTANTS = [
      "Slot::Connecting(_) => Some(match std::mem::replace(&mut *guard, Slot::Empty) "
      "{ Slot::Connecting(h) => h.await, _ => unreachable!() }),",
      SHUTTLE, "a cancelled request's connect is lost, and the next starts another"),
+    # DynamoDB answers the adapter must not misread, caught by the
+    # answer-sequence tests only if each sequence gets every attempt it
+    # lists, including on a client with one attempt (issue #37).
+    ("cas-500-fatal", "dynamodb.rs",
+     '                    _ => (WriteAnswer::Unknown, None, retried(format!("{e}"))),',
+     '                    _ if certain => (WriteAnswer::Fatal, None, format!("{e}")),\n'
+     '                    _ => (WriteAnswer::Unknown, None, retried(format!("{e}"))),',
+     DYNAMO, "cas calls a 500 on its only attempt Fatal"),
+    ("cas-drop-fatal", "dynamodb.rs",
+     '            Err(e) => (WriteAnswer::Unknown, None, format!("{e}")),',
+     '            Err(e) => (WriteAnswer::Fatal, None, format!("{e}")),',
+     DYNAMO, "cas calls a dropped connection Fatal"),
+    ("fenced-500-retry", "dynamodb.rs",
+     '                    _ => FencedOutcome::Unknown(format!("{e}")),',
+     '                    _ => FencedOutcome::Retry(format!("{e}")),',
+     DYNAMO, "fenced calls a 500 on its only attempt Retry"),
+    ("fenced-drop-retry", "dynamodb.rs",
+     '            Err(e) => FencedOutcome::Unknown(format!("{e}")),',
+     '            Err(e) => FencedOutcome::Retry(format!("{e}")),',
+     DYNAMO, "fenced calls a dropped connection Retry"),
+    ("conflict-resent-after-applied", "dynamodb.rs",
+     "if conflict && attempts.not_applied_holds() && conflicts < CONFLICT_RETRIES {",
+     "if conflict && conflicts < CONFLICT_RETRIES {",
+     DYNAMO, "cas sends again after a conflict when an earlier attempt may have applied"),
 ]
 
 
@@ -107,13 +133,13 @@ def main() -> int:
         global CANCEL, MUTANTS
         CANCEL = ["--test", "cancellation_prop"]
         MUTANTS = [(n, f, o, w, CANCEL, d) for n, f, o, w, sel, d in MUTANTS
-                   if sel is not LIB and sel is not SHUTTLE and n != "stale-held-status"]
+                   if sel not in (LIB, SHUTTLE, DYNAMO) and n != "stale-held-status"]
     mutants = [m for m in MUTANTS if not a.only or m[0] == a.only]
     if not mutants:
         print(f"no mutant named {a.only}", file=sys.stderr)
         return 2
 
-    for sel in (CANCEL, LIB, SHUTTLE):
+    for sel in (CANCEL, LIB, SHUTTLE, DYNAMO):
         rc, out = cargo(sel)
         if rc != 0:
             print(f"baseline fails ({' '.join(sel)}):\n{out[-2000:]}", file=sys.stderr)

@@ -167,9 +167,12 @@ The tests check this contract for every combination of answers the
 adapters can get, against a fake store that knows the truth:
 `every_cas_outcome_keeps_its_promise` and
 `every_fenced_outcome_keeps_its_promise`, in
-`crates/lock-client/tests/dynamodb_faults.rs` (every sequence of three SDK
-attempts, each answered normally, applied then 500, applied then a dropped
-connection, throttled, 500, denied, dropped, or for `fenced` cancelled) and
+`crates/lock-client/tests/dynamodb_faults.rs` (every sequence of one, two
+and three SDK attempts, each answered normally, applied then 500, applied
+then a dropped connection, throttled, 500, denied, dropped, for `cas` a
+`TransactionConflictException`, or for `fenced` cancelled; each client has
+its own retry quota, and each test checks that every sequence got the
+attempts it lists, issue #37) and
 in `crates/lock-client/src/dsql_contract.rs` (every answer to each statement:
 the write and its re-read, or `BEGIN`, the lock row, the caller's statement,
 `COMMIT` and `ROLLBACK`). Both reach every outcome, including `Unknown` and

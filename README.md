@@ -937,7 +937,10 @@ produces a counterexample:
   minutes). Each of thirteen one-line breaks of a cancellation rule (a key never
   freed, a `Lease` not aborted, a dead lease returned, `fenced` unbounded,
   and so on) must make a test fail; all are caught (`--prop-only` runs just the random
-  sequences, which catch three of them).
+  sequences, which catch three of them). Five more misread a DynamoDB answer
+  (a 500 or a dropped connection called `Fatal` or `Retry`, a `cas` sent
+  again after a conflict when an earlier attempt may have applied); the
+  answer-sequence tests catch each (issue #37).
 - **Cancel faults in the simulation** (`RunOptions::cancels`, `docs/simulation.md`).
   Clients drop `acquire` and `release` at random points and acquire again
   with the same owner id. P1 to P3 hold, and the model monitor replays the
