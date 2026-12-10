@@ -428,8 +428,9 @@ impl<S> Clone for Driver<S> {
 /// often because it is overloaded. Two mechanisms bound that load. The delay
 /// before a retry doubles with each consecutive failed request of the
 /// client, from `retry_backoff` up to the heartbeat period. And retries
-/// spend from a token bucket (capacity [`RetryBudget::CAPACITY`]) that every
-/// successful request refills by [`RetryBudget::REFILL`]. While the bucket
+/// spend from a token bucket of 10 tokens that every successful request
+/// refills by a tenth of a token, counted exactly (`lock_core::Budget`,
+/// proved in Lean; issue #40). While the bucket
 /// has a token, retries follow the doubling delays; once it is empty, every
 /// retry waits the full heartbeat period. A waiter reads once per heartbeat
 /// period anyway, so a client facing a failing store reads about as often
@@ -442,33 +443,28 @@ impl<S> Clone for Driver<S> {
 /// None of this changes what the core decides; it only changes when the
 /// driver performs a read the core asked for again.
 #[derive(Debug)]
-pub(crate) struct RetryBudget {
-    tokens: f64,
-    /// Consecutive failed requests (reads that failed, writes whose outcome
-    /// was `Unknown`), reset by any answer.
-    streak: u32,
-}
+pub(crate) struct RetryBudget(lock_core::Budget);
 
 impl Default for RetryBudget {
     fn default() -> Self {
-        RetryBudget {
-            tokens: Self::CAPACITY,
-            streak: 0,
-        }
+        RetryBudget(lock_core::budget_full())
     }
 }
 
+/// The arithmetic is the core's, counted in tenths of a token, and proved
+/// in Lean (`lock_core::budget_note`, `has_token`, `budget_spend`,
+/// `doubled`; issue #40).
 impl RetryBudget {
-    pub(crate) const CAPACITY: f64 = 10.0;
-    pub(crate) const REFILL: f64 = 0.1;
+    /// Whole tokens in a full bucket.
+    #[cfg(test)]
+    pub(crate) const CAPACITY: usize = 10;
 
     fn note(&mut self, ok: bool) {
-        if ok {
-            self.streak = 0;
-            self.tokens = (self.tokens + Self::REFILL).min(Self::CAPACITY);
-        } else {
-            self.streak = self.streak.saturating_add(1);
-        }
+        self.0 = lock_core::budget_note(self.0, ok);
+    }
+
+    fn streak(&self) -> u32 {
+        self.0.streak
     }
 
     /// The delay before the next retry, in milliseconds, before jitter:
@@ -476,33 +472,28 @@ impl RetryBudget {
     /// or `cap` when the bucket is empty.
     #[cfg(test)]
     fn delay(&mut self, base: u64, cap: u64) -> u64 {
-        let d = self.next_delay(base, cap);
+        let (doubled, has_token) = self.doubled(base);
+        let core = lock_core::Config {
+            lease: cap,
+            hold: cap,
+            poll: cap,
+        };
         self.spend();
-        d
+        lock_core::retry_delay(core, doubled, has_token)
     }
 
     /// `base` doubled for each earlier failure in the streak, and whether
     /// a token is left. `lock_core::retry_delay` caps it.
     fn doubled(&self, base: u64) -> (u64, bool) {
-        let doublings = self.streak.saturating_sub(1).min(32);
-        (base.saturating_mul(1u64 << doublings), self.tokens >= 1.0)
-    }
-
-    /// `delay` without spending a token.
-    #[cfg(test)]
-    fn next_delay(&self, base: u64, cap: u64) -> u64 {
-        if self.tokens < 1.0 {
-            return cap;
-        }
-        let doublings = self.streak.saturating_sub(1).min(32);
-        base.saturating_mul(1u64 << doublings).min(cap)
+        (
+            lock_core::doubled(self.0, base),
+            lock_core::has_token(self.0),
+        )
     }
 
     /// Spends a token for a retry, if there is one.
     fn spend(&mut self) {
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-        }
+        self.0 = lock_core::budget_spend(self.0);
     }
 }
 
@@ -578,7 +569,7 @@ impl<S: Store> Driver<S> {
         let base = ms_floor("retry_backoff", self.cfg.retry_backoff).unwrap_or(u64::MAX);
         let ((doubled, has_token), streak) = {
             let r = self.retries.lock().unwrap();
-            (r.doubled(base), r.streak)
+            (r.doubled(base), r.streak())
         };
         let delay = lock_core::retry_delay(self.core, doubled, has_token);
         // Equal jitter: half the delay, plus up to the other half, differing
@@ -1356,16 +1347,57 @@ mod tests {
             delays,
             [50, 100, 200, 400, 800, 1_600, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000]
         );
-        // An answer resets the doubling, but ten answers buy one token.
+        // An answer resets the doubling, but one answer is a tenth of a
+        // token: still the cap. Nine more make ten answers, one token (issue
+        // #40: this test used to make eleven).
         r.note(true);
         r.note(false);
         assert_eq!(r.delay(50, 2_000), 2_000);
-        for _ in 0..10 {
+        for _ in 0..9 {
             r.note(true);
         }
         r.note(false);
         assert_eq!(r.delay(50, 2_000), 50);
         assert_eq!(r.delay(50, 2_000), 2_000);
+    }
+
+    /// Issue #40 (reproducer from the issue): ten answers after the bucket
+    /// drains buy exactly one token.
+    #[test]
+    fn ten_answers_buy_one_token_after_the_bucket_drains() {
+        let mut r = RetryBudget::default();
+        for _ in 0..10 {
+            r.note(false);
+            r.delay(50, 2_000);
+        }
+        for _ in 0..10 {
+            r.note(true);
+        }
+        r.note(false);
+        assert_eq!(r.delay(50, 2_000), 50);
+    }
+
+    /// Issue #40: over many cycles of answers and failed reads, a retry
+    /// is fast exactly when the bucket, counted exactly in tenths of a
+    /// token, holds a whole token. No rounding is lost or gained.
+    #[test]
+    fn the_retry_bucket_counts_exactly_over_many_cycles() {
+        let mut r = RetryBudget::default();
+        let mut tenths: u64 = 100;
+        for cycle in 0..5_000u64 {
+            for _ in 0..(cycle * 7_919) % 23 {
+                r.note(true);
+                tenths = (tenths + 1).min(100);
+            }
+            for _ in 0..(cycle * 104_729) % 5 {
+                r.note(false);
+                let fast = r.delay(1, 1 << 40) < 1 << 40;
+                assert_eq!(fast, tenths >= 10, "cycle {cycle}: {tenths} tenths");
+                if fast {
+                    tenths -= 10;
+                }
+            }
+        }
     }
 
     #[test]
@@ -1381,7 +1413,7 @@ mod tests {
                 fast += 1;
             }
         }
-        assert_eq!(fast, RetryBudget::CAPACITY as usize);
+        assert_eq!(fast, RetryBudget::CAPACITY);
     }
 
     #[tokio::test(start_paused = true)]

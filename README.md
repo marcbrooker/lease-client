@@ -299,8 +299,9 @@ The client bounds what it adds:
   `retry_backoff`, doubled for each consecutive failed request of the
   client, up to the heartbeat period (whatever `retry_backoff` is). Each
   retry spends a token from a bucket per `LockClient`: 10 tokens, refilled
-  by a tenth of a token for each request the store answers; a failed read
-  that is not retried spends none. With the bucket empty, every retry waits
+  by a tenth of a token for each request the store answers, counted exactly,
+  so ten answers buy one token (issue #40); a failed read that is not
+  retried spends none. With the bucket empty, every retry waits
   the full heartbeat period. A retry is never put off past the last moment
   a read can still be answered before the deadline (the acquisition's, or
   the end of the lease while a heartbeat is unresolved): it goes out
@@ -560,13 +561,22 @@ Separately:
   `Releasing`, and sends no write that releases the record.
 - **When the driver acts** (`retry_delay_spec`, `retry_at_spec`,
   `give_up_at_spec`, `first_heartbeat_spec`, `next_heartbeat_spec`). The
-  driver keeps the clocks and the retry budget, but the core decides the
+  driver keeps the clocks, but the core decides the
   times: a retry waits at most the heartbeat period, is never sent past its
   step's deadline, and goes out early enough to be answered before it when
   that is possible; the driver stops waiting for a heartbeat when the hold
   window ends; heartbeats go a period apart, and the one after an overdue
   heartbeat a period after it. Issues #14, #20, #21 and #23 were in this
   code while the driver had it.
+- **The retry budget** (`LockCore/Budget.lean`: `budget_note_spec`,
+  `budget_spend_spec`, `has_token_spec`, `doubled_spec`,
+  `ten_answers_buy_a_token`, `nine_answers_do_not`,
+  `full_bucket_pays_ten_retries`). The core keeps the bucket's arithmetic,
+  in tenths of a token; the driver only holds the value. Each step is exact:
+  an answer refills one tenth up to 100 and ends the streak, a retry spends
+  ten when it can. Ten answers buy a token from any fill, nine do not from
+  empty, and a full bucket pays for exactly ten fast retries. Issue #40 was
+  in this code while the driver had it, in an `f64`.
 - **The guard names the session** (`fence_spec`). `fence`, which
   `Lease::guard` reads, is the session's fence while the lock is held and
   `None` otherwise.

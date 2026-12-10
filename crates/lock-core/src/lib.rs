@@ -1046,8 +1046,8 @@ pub fn fence(s: State) -> Option<u64> {
 //
 // When the driver acts: how long a failed read waits before it is retried,
 // when the driver stops waiting for a step that has a deadline, and when the
-// next heartbeat goes out. The driver keeps the clocks and the retry budget;
-// these decide the times, and are proved in Lean (`Proofs.lean`, "Timing").
+// next heartbeat goes out. The driver keeps the clocks; these decide the
+// times, and are proved in Lean (`Proofs.lean`, "Timing").
 
 /// `a + b`, or `u64::MAX` if that overflows.
 fn add_sat(a: Millis, b: Millis) -> Millis {
@@ -1088,8 +1088,95 @@ pub fn give_up_at(cfg: Config, s: State) -> Option<Millis> {
     }
 }
 
+// ---------------------------------------------------------------- retry budget
+//
+// How the driver paces the reads it retries (README, "Load on the store").
+// The driver keeps one `Budget` per `LockClient` and passes it in; these
+// decide how it changes, and are proved in Lean (`Proofs.lean`, "Retry
+// budget"). It was the driver's, in an `f64`, where ten answers after the
+// bucket drained came to 0.9999999999999999 of a token (issue #40).
+
+/// The retry budget: a token bucket of 10 tokens, counted exactly, in
+/// tenths of a token, and the number of consecutive failed requests.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+pub struct Budget {
+    /// Tenths of a token: at most 100, a full bucket of 10 tokens. A retry
+    /// costs 10, a whole token; each answered request refills 1.
+    pub tenths: u32,
+    /// Consecutive failed requests (reads that failed, writes whose outcome
+    /// was `Unknown`), reset by any answer.
+    pub streak: u32,
+}
+
+/// A full bucket and no failures. Proved in Lean (`budget_full_spec`).
+pub fn budget_full() -> Budget {
+    Budget {
+        tenths: 100,
+        streak: 0,
+    }
+}
+
+/// Records one store request: an answer (`ok`) refills a tenth of a token,
+/// up to a full bucket, and ends the streak; a failure lengthens the
+/// streak. Proved in Lean (`budget_note_spec`).
+pub fn budget_note(b: Budget, ok: bool) -> Budget {
+    if ok {
+        let tenths = if b.tenths < 100 { b.tenths + 1 } else { 100 };
+        Budget { tenths, streak: 0 }
+    } else {
+        let streak = if b.streak < u32::MAX {
+            b.streak + 1
+        } else {
+            u32::MAX
+        };
+        Budget {
+            tenths: b.tenths,
+            streak,
+        }
+    }
+}
+
+/// Whether a whole token is left for a retry. Proved in Lean
+/// (`has_token_spec`).
+pub fn has_token(b: Budget) -> bool {
+    b.tenths >= 10
+}
+
+/// Spends a token for a retry, if there is one. Proved in Lean
+/// (`budget_spend_spec`).
+pub fn budget_spend(b: Budget) -> Budget {
+    if b.tenths >= 10 {
+        Budget {
+            tenths: b.tenths - 10,
+            streak: b.streak,
+        }
+    } else {
+        b
+    }
+}
+
+/// `base` doubled for each earlier failure in the streak (at most 32
+/// doublings), or `u64::MAX` if that overflows. `retry_delay` caps it.
+/// Proved in Lean (`doubled_spec`).
+pub fn doubled(b: Budget, base: Millis) -> Millis {
+    let d = if b.streak == 0 {
+        0
+    } else if b.streak > 33 {
+        32
+    } else {
+        b.streak - 1
+    };
+    let f: u64 = 1 << d;
+    if base > u64::MAX / f {
+        u64::MAX
+    } else {
+        base * f
+    }
+}
+
 /// The delay before a failed read is retried, from the doubled backoff the
-/// driver's budget gives (`doubled`): never more than the heartbeat period
+/// budget gives (`doubled`): never more than the heartbeat period
 /// (`cfg.poll`), and the full period when the budget has no token left.
 /// Proved in Lean (`retry_delay_spec`).
 pub fn retry_delay(cfg: Config, doubled: Millis, has_token: bool) -> Millis {

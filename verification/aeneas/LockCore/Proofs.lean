@@ -1136,7 +1136,7 @@ theorem fence_spec (s : State) :
 
 /-! ### Timing: when the driver acts
 
-The driver keeps the clocks and the retry budget; these functions decide
+The driver keeps the clocks; these functions decide
 the times. Issues #14, #20, #21 and #23 were in this code while it was the
 driver's, where no proof reached it. -/
 

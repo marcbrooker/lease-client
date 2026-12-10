@@ -1047,19 +1047,101 @@ def give_up_at (cfg : Config) (s : State) : Result (Option Std.U64) := do
     ok (some i)
   | State.Releasing => ok none
 
+/-- [lock_core::Budget]
+    Source: 'crates/lock-core/src/lib.rs', lines 1103:0-1110:1
+    Visibility: public -/
+structure Budget where
+  tenths : Std.U32
+  streak : Std.U32
+
+/-- [lock_core::{impl core::clone::Clone for lock_core::Budget}::clone]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1101:9-1101:14
+    Visibility: public -/
+def Budget.Insts.CoreCloneClone.clone (self : Budget) : Result Budget := do
+  ok self
+
+/-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Budget}]
+    Source: 'crates/lock-core/src/lib.rs', lines 1101:9-1101:14 -/
+@[reducible]
+def Budget.Insts.CoreCloneClone : core.clone.Clone Budget := {
+  clone := Budget.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Budget}]
+    Source: 'crates/lock-core/src/lib.rs', lines 1101:16-1101:20 -/
+@[reducible]
+def Budget.Insts.CoreMarkerCopy : core.marker.Copy Budget := {
+  cloneInst := Budget.Insts.CoreCloneClone
+}
+
+/-- [lock_core::budget_full]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1113:0-1118:1
+    Visibility: public -/
+def budget_full : Result Budget := do
+  ok { tenths := 100#u32, streak := 0#u32 }
+
+/-- [lock_core::budget_note]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1123:0-1138:1
+    Visibility: public -/
+def budget_note (b : Budget) (ok1 : Bool) : Result Budget := do
+  if ok1
+  then
+    if b.tenths < 100#u32
+    then let tenths ← b.tenths + 1#u32
+         ok { tenths, streak := 0#u32 }
+    else ok { tenths := 100#u32, streak := 0#u32 }
+  else
+    if b.streak < core.num.U32.MAX
+    then let streak ← b.streak + 1#u32
+         ok { b with streak }
+    else ok { b with streak := core.num.U32.MAX }
+
+/-- [lock_core::has_token]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1142:0-1144:1
+    Visibility: public -/
+def has_token (b : Budget) : Result Bool := do
+  ok (b.tenths >= 10#u32)
+
+/-- [lock_core::budget_spend]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1148:0-1157:1
+    Visibility: public -/
+def budget_spend (b : Budget) : Result Budget := do
+  if b.tenths >= 10#u32
+  then let i ← b.tenths - 10#u32
+       ok { b with tenths := i }
+  else ok b
+
+/-- [lock_core::doubled]:
+    Source: 'crates/lock-core/src/lib.rs', lines 1162:0-1176:1
+    Visibility: public -/
+def doubled (b : Budget) (base : Std.U64) : Result Std.U64 := do
+  let d ←
+    if b.streak = 0#u32
+    then ok 0#u32
+    else if b.streak > 33#u32
+         then ok 32#u32
+         else b.streak - 1#u32
+  let f ← 1#u64 <<< d
+  let i ← core.num.U64.MAX / f
+  if base > i
+  then ok core.num.U64.MAX
+  else base * f
+
 /-- [lock_core::retry_delay]:
-    Source: 'crates/lock-core/src/lib.rs', lines 1095:0-1101:1
+    Source: 'crates/lock-core/src/lib.rs', lines 1182:0-1188:1
     Visibility: public -/
 def retry_delay
-  (cfg : Config) (doubled : Std.U64) (has_token : Bool) : Result Std.U64 := do
-  if has_token
-  then if doubled > cfg.poll
+  (cfg : Config) (doubled1 : Std.U64) (has_token1 : Bool) :
+  Result Std.U64
+  := do
+  if has_token1
+  then if doubled1 > cfg.poll
        then ok cfg.poll
-       else ok doubled
+       else ok doubled1
   else ok cfg.poll
 
 /-- [lock_core::Retry]
-    Source: 'crates/lock-core/src/lib.rs', lines 1107:0-1113:1
+    Source: 'crates/lock-core/src/lib.rs', lines 1194:0-1200:1
     Visibility: public -/
 @[discriminant isize]
 inductive Retry where
@@ -1067,27 +1149,27 @@ inductive Retry where
 | GiveUp : Std.U64 → Retry
 
 /-- [lock_core::{impl core::clone::Clone for lock_core::Retry}::clone]:
-    Source: 'crates/lock-core/src/lib.rs', lines 1105:9-1105:14
+    Source: 'crates/lock-core/src/lib.rs', lines 1192:9-1192:14
     Visibility: public -/
 def Retry.Insts.CoreCloneClone.clone (self : Retry) : Result Retry := do
   ok self
 
 /-- Trait implementation: [lock_core::{impl core::clone::Clone for lock_core::Retry}]
-    Source: 'crates/lock-core/src/lib.rs', lines 1105:9-1105:14 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 1192:9-1192:14 -/
 @[reducible]
 def Retry.Insts.CoreCloneClone : core.clone.Clone Retry := {
   clone := Retry.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [lock_core::{impl core::marker::Copy for lock_core::Retry}]
-    Source: 'crates/lock-core/src/lib.rs', lines 1105:16-1105:20 -/
+    Source: 'crates/lock-core/src/lib.rs', lines 1192:16-1192:20 -/
 @[reducible]
 def Retry.Insts.CoreMarkerCopy : core.marker.Copy Retry := {
   cloneInst := Retry.Insts.CoreCloneClone
 }
 
 /-- [lock_core::retry_at]:
-    Source: 'crates/lock-core/src/lib.rs', lines 1123:0-1144:1
+    Source: 'crates/lock-core/src/lib.rs', lines 1210:0-1231:1
     Visibility: public -/
 def retry_at
   (now : Std.U64) (delay : Std.U64) (deadline : Option Std.U64) (rpc : Std.U64)
@@ -1114,7 +1196,7 @@ def retry_at
                ok (Retry.GiveUp i)
 
 /-- [lock_core::first_heartbeat]:
-    Source: 'crates/lock-core/src/lib.rs', lines 1149:0-1156:1
+    Source: 'crates/lock-core/src/lib.rs', lines 1236:0-1243:1
     Visibility: public -/
 def first_heartbeat
   (cfg : Config) (lease_start1 : Std.U64) (now : Std.U64) :
@@ -1126,7 +1208,7 @@ def first_heartbeat
   else ok now
 
 /-- [lock_core::next_heartbeat]:
-    Source: 'crates/lock-core/src/lib.rs', lines 1164:0-1171:1
+    Source: 'crates/lock-core/src/lib.rs', lines 1251:0-1258:1
     Visibility: public -/
 def next_heartbeat
   (cfg : Config) (slot : Std.U64) (now : Std.U64) (overdue : Bool) :

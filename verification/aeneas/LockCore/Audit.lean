@@ -7,6 +7,7 @@ import LockCore.Proofs
 import LockCore.Clocks
 import LockCore.Takeover
 import LockCore.Liveness
+import LockCore.Budget
 
 #print axioms LockCore.step_spec
 #print axioms LockCore.step_release_spec
@@ -39,3 +40,11 @@ import LockCore.Liveness
 #print axioms LockCore.Takeover.takeover_unknown
 #print axioms LockCore.Takeover.takeover_cas_unknown
 #print axioms LockCore.Liveness.store_back_seen
+#print axioms LockCore.budget_note_spec
+#print axioms LockCore.budget_spend_spec
+#print axioms LockCore.has_token_spec
+#print axioms LockCore.doubled_spec
+#print axioms LockCore.budget_bounded
+#print axioms LockCore.ten_answers_buy_a_token
+#print axioms LockCore.nine_answers_do_not
+#print axioms LockCore.full_bucket_pays_ten_retries
