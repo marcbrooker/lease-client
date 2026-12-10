@@ -958,10 +958,14 @@ impl Lease {
         shared.set(s);
         let (release_tx, release_rx) = mpsc::channel(1);
         let (status_tx, status) = watch::channel(LeaseStatus::Held);
+        // The session's end is tied to the task's future, made here, not to
+        // its body: a future is dropped without running when its runtime
+        // shuts down before polling it, and the body never starts (issue
+        // #39).
         let task = rt::spawn(holder_task(
             driver.clone(),
             key.to_string(),
-            shared.clone(),
+            SessionOver(shared.clone()),
             release_rx,
             status_tx,
         ));
@@ -1145,17 +1149,19 @@ impl Drop for SessionOver {
     }
 }
 
+/// `over` ends the session however this task ends (its session over, a
+/// panic in the store, an abort, its runtime shut down, before or after its
+/// first poll): no guard or validity once it has stopped (issues #15, #39).
+/// It is an argument, so the future owns it from the start.
 async fn holder_task<S: Store>(
     driver: Driver<S>,
     key: String,
-    shared: Arc<Shared>,
+    over: SessionOver,
     mut release_rx: mpsc::Receiver<ReleaseReply>,
     status: watch::Sender<LeaseStatus>,
 ) {
-    // However this task ends (its session over, a panic in the store, an
-    // abort, its runtime shut down), the session is over: no guard or
-    // validity once it has stopped (issue #15).
-    let _over = SessionOver(shared.clone());
+    let shared = over.0.clone();
+    let _over = over;
     let mut s = *shared.state.lock().unwrap();
     // The schedule starts at the lease start, the acquire write's send time,
     // not now: the acquire's answer (up to rpc_timeout later, or later still

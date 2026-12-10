@@ -31,6 +31,8 @@ LIB = ["--lib"]
 SHUTTLE = ["--release", "--test", "shuttle"]
 # The DynamoDB answer-sequence tests (fake endpoint, no AWS account).
 DYNAMO = ["--test", "dynamodb_faults", "--", "every_"]
+# A runtime shut down while a Lease is held (issue #39).
+SHUTDOWN = ["--test", "runtime_shutdown_guard", "--test", "stopped_task_guard"]
 
 # name, file, old text, new text, test selection, what it breaks
 MUTANTS = [
@@ -97,6 +99,36 @@ MUTANTS = [
      "if conflict && attempts.not_applied_holds() && conflicts < CONFLICT_RETRIES {",
      "if conflict && conflicts < CONFLICT_RETRIES {",
      DYNAMO, "cas sends again after a conflict when an earlier attempt may have applied"),
+    # DSQL fenced outcomes, each case's one label, caught by the contract
+    # test's exact table and the issue's reproducer (issue #38).
+    ("fenced-unknown-before-commit", "dsql.rs",
+     "        Failure::NotApplied(m) | Failure::Unknown(m) => FencedOutcome::Retry(m),",
+     "        Failure::NotApplied(m) => FencedOutcome::Retry(m),\n"
+     "        Failure::Unknown(m) => FencedOutcome::Unknown(m),",
+     LIB, "a dropped connection before COMMIT is Unknown"),
+    ("fenced-rollback-answer-kept", "dsql.rs",
+     "                            if tx.rollback().await.is_err() {\n"
+     "                                c.close();\n"
+     "                            }",
+     "                            tx.rollback().await?;",
+     LIB, "a lost lock whose ROLLBACK failed is not Rejected"),
+    ("failed-rollback-connection-kept", "dsql.rs",
+     "                                c.close();\n", "",
+     LIB, "a connection whose ROLLBACK failed is used again"),
+    ("parameter-count-unchecked", "dsql.rs",
+     "                            if want != st.params.len() {",
+     "                            if false {",
+     LIB, "a statement with too few parameters is not Fatal"),
+    ("parameter-type-unchecked", "dsql.rs",
+     "                                if wrong_type(&e) {",
+     "                                if false {",
+     LIB, "a parameter of the wrong type is not Fatal"),
+    # The session's end belongs to the renewal task's future from its
+    # creation, not to its body, which an unpolled task never runs (#39).
+    ("session-over-in-body", "client.rs",
+     "    let _over = over;",
+     "    std::mem::forget(over);\n    let _over = SessionOver(shared.clone());",
+     SHUTDOWN, "a runtime shut down before the renewal task ran leaves the guard out"),
 ]
 
 
@@ -125,7 +157,7 @@ def run_shuttle() -> tuple[int, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--only", help="run one mutant by name")
+    ap.add_argument("--only", help="run only these mutants (names, comma-separated)")
     ap.add_argument("--prop-only", action="store_true",
                     help="run only the random-sequence test against the mutants of client.rs")
     a = ap.parse_args()
@@ -133,13 +165,14 @@ def main() -> int:
         global CANCEL, MUTANTS
         CANCEL = ["--test", "cancellation_prop"]
         MUTANTS = [(n, f, o, w, CANCEL, d) for n, f, o, w, sel, d in MUTANTS
-                   if sel not in (LIB, SHUTTLE, DYNAMO) and n != "stale-held-status"]
-    mutants = [m for m in MUTANTS if not a.only or m[0] == a.only]
+                   if sel not in (LIB, SHUTTLE, DYNAMO, SHUTDOWN) and n != "stale-held-status"]
+    only = set(a.only.split(",")) if a.only else None
+    mutants = [m for m in MUTANTS if not only or m[0] in only]
     if not mutants:
         print(f"no mutant named {a.only}", file=sys.stderr)
         return 2
 
-    for sel in (CANCEL, LIB, SHUTTLE, DYNAMO):
+    for sel in (CANCEL, LIB, SHUTTLE, DYNAMO, SHUTDOWN):
         rc, out = cargo(sel)
         if rc != 0:
             print(f"baseline fails ({' '.join(sel)}):\n{out[-2000:]}", file=sys.stderr)
