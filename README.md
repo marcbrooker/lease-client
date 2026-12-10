@@ -186,7 +186,7 @@ The outcome is a `FencedOutcome`:
 | `Applied` | the check passed and the writes were applied | done |
 | `Rejected` | the lock record no longer names this session; nothing was applied | stop: you have lost the lock |
 | `Retry(msg)` | nothing was applied, for a reason other than a failed lock check (a conflicting transaction, a condition of your own failing, throttling; on DSQL also a takeover that commits while the transaction is open) | retry if that makes sense |
-| `Unknown(msg)` | the writes may or may not have been applied, now or later (a timeout, a lost response: the request may still be on its way) | retry only writes with a condition of their own (below), which fails if the first one landed; a read that shows nothing does not settle it, and the fence does not help, since both requests carry it |
+| `Unknown(msg)` | the writes may or may not have been applied, now or later (a timeout, a lost response: the request may still be on its way); on DSQL only when the `COMMIT` itself fails, since nothing before it can apply | retry only writes with a condition of their own (below), which fails if the first one landed; a read that shows nothing does not settle it, and the fence does not help, since both requests carry it |
 | `Fatal(msg)` | a configuration or permission error; nothing was applied | fix it |
 
 **There is no fenced read.** Reads of your data are not checked against the

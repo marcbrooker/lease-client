@@ -139,6 +139,18 @@ most once more only if its lock check still passes, and then the session
 still holds the lock (P3). A retry whose lock check fails then is why
 `Rejected` is settled like `Fatal` and `Retry` below (issue #7).
 
+The table above is what each outcome promises; it is sound to answer
+`Unknown` whenever in doubt. But `Unknown` costs the caller (below), so an
+adapter must not answer it when it knows more (issue #38). `fenced` is
+`Unknown` only when its writes may have been committed: on DSQL, only for a
+failure of the `COMMIT` itself. Before `COMMIT` is sent nothing can have
+applied, so a dropped connection there is `Retry`; a lock check that matched
+no row is `Rejected`, whatever its `ROLLBACK` answers; and a statement the
+client cannot send as written (the wrong number of parameters, or a
+parameter of the wrong type) is `Fatal`. The DSQL contract test
+(`dsql_contract.rs`, `fenced_label`) checks the one label expected for every
+combination of answers, not only that the label is sound.
+
 That is per call. A caller that calls `fenced` again after `Unknown` makes a
 new call with a new token and the same fence, and the first call's request
 may still be applied after the second. Both then apply, unless the writes

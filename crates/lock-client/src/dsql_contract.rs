@@ -250,6 +250,40 @@ async fn every_cas_outcome_keeps_its_promise() {
     ]);
 }
 
+/// The one outcome `fenced` must give for each combination of answers
+/// (issue #38): the README's outcome table, case by case. Before COMMIT is
+/// sent nothing can have applied, so nothing there is `Unknown`; a lock row
+/// that matched no rows is `Rejected`, whatever ROLLBACK answers; at COMMIT,
+/// only an OCC abort (40001) says `Retry` and only a fatal SQLSTATE says
+/// `Fatal`, since anything else may come after the server committed.
+fn fenced_label(lock_held: bool, begin: Ans, lock: Ans, user: Ans, commit: Ans) -> &'static str {
+    fn before(a: Ans) -> Option<&'static str> {
+        match a {
+            Ans::Normal => None,
+            Ans::Error("42501") => Some("Fatal"),
+            Ans::Dropped | Ans::Error(_) => Some("Retry"),
+            Ans::AppliedThenDrop | Ans::AppliedThenError(_) => {
+                unreachable!("not an answer before COMMIT: {a:?}")
+            }
+        }
+    }
+    if let Some(l) = before(begin).or_else(|| before(lock)) {
+        return l;
+    }
+    if !lock_held {
+        return "Rejected";
+    }
+    if let Some(l) = before(user) {
+        return l;
+    }
+    match commit {
+        Ans::Normal => "Applied",
+        Ans::Error("40001") => "Retry",
+        Ans::Error("42501") => "Fatal",
+        _ => "Unknown",
+    }
+}
+
 #[derive(Default)]
 struct TxModel {
     committed: usize,
@@ -326,6 +360,8 @@ async fn every_fenced_outcome_keeps_its_promise() {
                                 }
                                 FencedOutcome::Unknown(_) => "Unknown",
                             };
+                            let want = fenced_label(lock_held, begin, lock, user, commit);
+                            assert_eq!(kind, want, "{ctx}: the wrong outcome");
                             format!("{kind}, applied {committed}")
                             });
                         }

@@ -45,7 +45,7 @@ import sys
 NOTE = re.compile(r"//\s*await-audit:\s*(bounded|task|local|setup)\s*:\s*\S")
 LOOKBACK = 3
 # Files compiled only into tests (included with #[cfg(test)] from dsql.rs).
-TEST_FILES = {"dsql_fake_pg.rs", "dsql_contract.rs"}
+TEST_FILES = {"dsql_fake_pg.rs", "dsql_contract.rs", "dsql_fenced_labels.rs"}
 SLEEPS = re.compile(r"\b(sleep|sleep_until|yield_now)\s*\(")
 LIMIT_CALLS = re.compile(r"\b(timeout|with_conn)\s*\($")
 CALL = re.compile(r"(?:\bself\.|\bSelf::|\b)(\w+)\s*\(")

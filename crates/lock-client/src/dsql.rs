@@ -108,6 +108,8 @@ impl std::fmt::Debug for Statement {
 pub(crate) struct PgConn {
     client: Client,
     task: AbortOnDrop,
+    /// Set by `close`, which the socket task may not have seen yet.
+    closed: bool,
 }
 
 /// Aborts the socket task when dropped, unless detached.
@@ -134,13 +136,25 @@ impl PgConn {
         PgConn {
             client,
             task: AbortOnDrop(Some(task)),
+            closed: false,
+        }
+    }
+
+    /// Closes the connection: its socket task is stopped, so `is_closed`
+    /// is true and the slot connects afresh for the next request.
+    fn close(&mut self) {
+        self.closed = true;
+        if let Some(t) = self.task.0.take() {
+            t.abort();
         }
     }
 
     /// The client alone, its socket task left running (for a connection
     /// that is not in the store's slot).
     fn detach(self) -> Client {
-        let PgConn { client, mut task } = self;
+        let PgConn {
+            client, mut task, ..
+        } = self;
         task.0 = None;
         client
     }
@@ -161,7 +175,7 @@ impl std::ops::DerefMut for PgConn {
 
 impl Conn for PgConn {
     fn is_closed(&self) -> bool {
-        self.client.is_closed()
+        self.closed || self.client.is_closed()
     }
 }
 
@@ -343,11 +357,35 @@ fn classify(e: &tokio_postgres::Error) -> Failure {
 }
 
 /// Where a fenced transaction failed. Before COMMIT nothing can have
-/// applied; a failure of the COMMIT itself may come after the server
-/// committed.
+/// applied, so nothing there is `Unknown` (issue #38); a failure of the
+/// COMMIT itself may come after the server committed.
 enum Fenced {
     BeforeCommit(tokio_postgres::Error),
+    /// A caller's statement that cannot run as written: the wrong number of
+    /// parameters, or a parameter of the wrong type. Found in the client,
+    /// before the statement is sent, and the same on every retry.
+    Malformed(String),
     AtCommit(tokio_postgres::Error),
+}
+
+/// A parameter whose Rust type does not match the statement's (`Fenced::Malformed`).
+fn wrong_type(e: &tokio_postgres::Error) -> bool {
+    std::error::Error::source(e).is_some_and(|s| {
+        s.downcast_ref::<tokio_postgres::types::WrongType>()
+            .is_some()
+    })
+}
+
+/// The outcome of a fenced transaction that failed before COMMIT was sent.
+/// It cannot have applied, so an error that `classify` calls `Unknown` (one
+/// without a SQLSTATE: a dropped connection) is `Retry` here (issue #38).
+/// `classify` stays as it is for `cas`, an autocommit write, where such an
+/// error may come after the write applied.
+fn before_commit_failure(e: &tokio_postgres::Error) -> FencedOutcome {
+    match classify(e) {
+        Failure::NotApplied(m) | Failure::Unknown(m) => FencedOutcome::Retry(m),
+        Failure::Fatal(m) => FencedOutcome::Fatal(m),
+    }
 }
 
 impl From<tokio_postgres::Error> for Fenced {
@@ -615,17 +653,40 @@ impl DsqlStore {
                         let (owner, fence) = (guard.owner as i64, guard.fence as i64);
                         let params: [&(dyn ToSql + Sync); 3] = [&guard.key, &owner, &fence];
                         if tx.execute(&lock_sql, &params).await? != 1 {
-                            tx.rollback().await?;
+                            // The lock check failed, whatever ROLLBACK
+                            // answers: `Rejected` (issue #38). If ROLLBACK
+                            // failed, the connection may still be inside
+                            // this transaction; close it, so the slot
+                            // connects afresh for the next request.
+                            if tx.rollback().await.is_err() {
+                                c.close();
+                            }
                             return Ok::<_, Fenced>(false);
                         }
                         Self::pause(pause).await;
                         for st in &statements {
+                            let prepared = tx.prepare(st.sql.as_str()).await?;
+                            let want = prepared.params().len();
+                            if want != st.params.len() {
+                                return Err(Fenced::Malformed(format!(
+                                    "the statement {:?} takes {want} parameters, \
+                                     but {} were bound",
+                                    st.sql,
+                                    st.params.len()
+                                )));
+                            }
                             let params: Vec<&(dyn ToSql + Sync)> = st
                                 .params
                                 .iter()
                                 .map(|p| &**p as &(dyn ToSql + Sync))
                                 .collect();
-                            tx.execute(st.sql.as_str(), &params).await?;
+                            tx.execute(&prepared, &params).await.map_err(|e| {
+                                if wrong_type(&e) {
+                                    Fenced::Malformed(format!("{:?}: {}", st.sql, describe(&e)))
+                                } else {
+                                    Fenced::BeforeCommit(e)
+                                }
+                            })?;
                         }
                         sent.store(true, std::sync::atomic::Ordering::SeqCst);
                         tx.commit().await.map_err(Fenced::AtCommit)?;
@@ -649,11 +710,8 @@ impl DsqlStore {
             )),
             Ok(Some(Ok(true))) => FencedOutcome::Applied,
             Ok(Some(Ok(false))) => FencedOutcome::Rejected,
-            Ok(Some(Err(Fenced::BeforeCommit(e)))) => match classify(&e) {
-                Failure::NotApplied(m) => FencedOutcome::Retry(m),
-                Failure::Unknown(m) => FencedOutcome::Unknown(m),
-                Failure::Fatal(m) => FencedOutcome::Fatal(m),
-            },
+            Ok(Some(Err(Fenced::BeforeCommit(e)))) => before_commit_failure(&e),
+            Ok(Some(Err(Fenced::Malformed(m)))) => FencedOutcome::Fatal(m),
             Ok(Some(Err(Fenced::AtCommit(e)))) => commit_failure(&e),
         }
     }
@@ -2353,3 +2411,8 @@ mod faults {
         );
     }
 }
+
+/// Issue #38: the outcome `fenced` reports when it fails before COMMIT.
+#[cfg(test)]
+#[path = "dsql_fenced_labels.rs"]
+mod fenced_labels;
