@@ -125,9 +125,14 @@ MUTANTS = [
      LIB, "a parameter of the wrong type is not Fatal"),
     # The session's end belongs to the renewal task's future from its
     # creation, not to its body, which an unpolled task never runs (#39).
+    # The code before the fix: the guard made in the body (three edits).
     ("session-over-in-body", "client.rs",
-     "    let _over = over;",
-     "    std::mem::forget(over);\n    let _over = SessionOver(shared.clone());",
+     ["            SessionOver(shared.clone()),\n",
+      "    over: SessionOver,\n",
+      "    let shared = over.0.clone();\n    let _over = over;\n"],
+     ["            shared.clone(),\n",
+      "    over: Arc<Shared>,\n",
+      "    let shared = over;\n    let _over = SessionOver(shared.clone());\n"],
      SHUTDOWN, "a runtime shut down before the renewal task ran leaves the guard out"),
 ]
 
@@ -183,14 +188,20 @@ def main() -> int:
     for name, fname, old, new, sel, what in mutants:
         path = SRC / fname
         original = path.read_text()
-        if original.count(old) != 1:
-            print(f"{name}: expected one occurrence of {old!r}, found {original.count(old)}",
-                  file=sys.stderr)
+        # One edit, or a list of edits (old, new) made together.
+        edits = list(zip(old, new)) if isinstance(old, list) else [(old, new)]
+        missing = [o for o, _ in edits if original.count(o) != 1]
+        if missing:
+            print(f"{name}: expected one occurrence of {missing[0]!r}, found "
+                  f"{original.count(missing[0])}", file=sys.stderr)
             survived.append(name)
             continue
+        mutated = original
+        for o, n in edits:
+            mutated = mutated.replace(o, n)
         started = time.time()
         try:
-            path.write_text(original.replace(old, new))
+            path.write_text(mutated)
             rc, out = cargo(sel)
         finally:
             path.write_text(original)
